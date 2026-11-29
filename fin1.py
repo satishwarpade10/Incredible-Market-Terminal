@@ -17,7 +17,7 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import yfinance as yf
-
+import streamlit.components.v1 as components
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN = time(9, 15)
 MARKET_CLOSE = time(15, 30)
@@ -1110,6 +1110,7 @@ def _ensure_subscription_state() -> None:
 
 
 
+
 def _render_subscription_gate(
     module_key: str,
     title: str,
@@ -1120,9 +1121,60 @@ def _render_subscription_gate(
     st.markdown(f"### {title}")
     st.caption(subtitle)
 
-    st.warning(
-        "An active paid subscription is required to access this scanner."
-    )
+    auth_data = st.session_state.get("imt_firebase_auth")
+
+    if not auth_data:
+        st.warning("Please log in using your mobile OTP to access subscriptions.")
+        return False
+
+    if isinstance(auth_data, dict):
+        id_token = auth_data.get("idToken") or auth_data.get("id_token")
+    else:
+        id_token = getattr(auth_data, "idToken", None)
+
+    if not id_token:
+        st.error("Firebase login token is unavailable. Please log in again.")
+        return False
+
+    headers = {"Authorization": f"Bearer {id_token}"}
+
+    plan_ids = {
+        "fno_index": ["fno_monthly", "fno_6months", "fno_annual"],
+        "swing": ["swing_monthly", "swing_6months", "swing_annual"],
+        "investment": ["investment_annual"],
+    }
+
+    try:
+        status_response = requests.get(
+            f"{PAYMENT_API_BASE_URL}/subscription-status",
+            headers=headers,
+            timeout=20,
+        )
+        status_response.raise_for_status()
+        status_data = status_response.json()
+
+        subscription = status_data.get("subscriptions", {}).get(
+            module_key, {}
+        )
+
+        if subscription.get("active"):
+            st.success("Your subscription is active.")
+            expiry = subscription.get("expires_at")
+            if expiry:
+                st.caption(f"Subscription expiry: {expiry}")
+            return True
+
+    except requests.RequestException as exc:
+        st.error(f"Could not check subscription status: {exc}")
+        return False
+
+    st.warning("An active subscription is required for this scanner.")
+
+    selected_plan_ids = plan_ids.get(module_key, [])
+
+    if not selected_plan_ids:
+        st.error("No payment plans are configured for this scanner.")
+        return False
 
     cols = st.columns(len(plans))
 
@@ -1148,12 +1200,120 @@ def _render_subscription_gate(
                 unsafe_allow_html=True,
             )
 
-    st.info(
-        "Secure payment and subscription verification are being connected. "
-        "Paid scanner access will unlock only after payment verification."
-    )
+            if idx >= len(selected_plan_ids):
+                continue
+
+            plan_id = selected_plan_ids[idx]
+
+            if st.button(
+                f"Subscribe: {plan_name}",
+                key=f"subscribe_{module_key}_{plan_id}",
+                use_container_width=True,
+            ):
+                try:
+                    order_response = requests.post(
+                        f"{PAYMENT_API_BASE_URL}/create-order",
+                        json={"plan_id": plan_id},
+                        headers=headers,
+                        timeout=20,
+                    )
+                    order_response.raise_for_status()
+                    order = order_response.json()
+
+                    import json
+
+                    checkout_data = {
+                        "order_id": order["order_id"],
+                        "amount": order["amount"],
+                        "currency": order["currency"],
+                        "key_id": order["key_id"],
+                        "api_url": PAYMENT_API_BASE_URL,
+                        "token": id_token,
+                        "plan_name": plan_name,
+                    }
+
+                    checkout_json = json.dumps(checkout_data)
+
+                    components.html(
+                        f"""
+                        <div id="payment-status">
+                            <p>Opening secure Razorpay checkout...</p>
+                        </div>
+                        <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+                        <script>
+                        const data = {checkout_json};
+
+                        const options = {{
+                            key: data.key_id,
+                            amount: data.amount,
+                            currency: data.currency,
+                            name: "Incredible Market Terminal",
+                            description: data.plan_name,
+                            order_id: data.order_id,
+                            handler: async function(response) {{
+                                document.getElementById("payment-status").innerText =
+                                    "Verifying payment securely...";
+
+                                try {{
+                                    const result = await fetch(
+                                        data.api_url + "/verify-payment",
+                                        {{
+                                            method: "POST",
+                                            headers: {{
+                                                "Content-Type": "application/json",
+                                                "Authorization": "Bearer " + data.token
+                                            }},
+                                            body: JSON.stringify({{
+                                                razorpay_order_id: response.razorpay_order_id,
+                                                razorpay_payment_id: response.razorpay_payment_id,
+                                                razorpay_signature: response.razorpay_signature
+                                            }})
+                                        }}
+                                    );
+
+                                    const body = await result.json();
+
+                                    if (!result.ok) {{
+                                        throw new Error(body.detail || "Verification failed");
+                                    }}
+
+                                    document.getElementById("payment-status").innerText =
+                                        "Payment verified! Return to the app and refresh access.";
+                                }} catch (error) {{
+                                    document.getElementById("payment-status").innerText =
+                                        "Verification error: " + error.message;
+                                }}
+                            }},
+                            modal: {{
+                                ondismiss: function() {{
+                                    document.getElementById("payment-status").innerText =
+                                        "Checkout closed. You can try again.";
+                                }}
+                            }},
+                            theme: {{color: "#059669"}}
+                        }};
+
+                        const checkout = new Razorpay(options);
+                        checkout.open();
+                        </script>
+                        """,
+                        height=160,
+                    )
+
+                except requests.RequestException as exc:
+                    st.error(f"Could not create payment order: {exc}")
+                except Exception as exc:
+                    st.error(f"Payment could not be started: {exc}")
+
+    if st.button(
+        "Refresh subscription access",
+        key=f"refresh_subscription_{module_key}",
+        use_container_width=True,
+    ):
+        st.rerun()
 
     return False
+
 
 
 @st.cache_data(ttl=300, show_spinner=False)
