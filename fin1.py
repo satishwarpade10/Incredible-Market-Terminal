@@ -1,13 +1,19 @@
 import contextlib
 import io
 import logging
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, time
-from typing import Callable, Dict, Iterable, List, Optional
+from email.utils import parsedate_to_datetime
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -53,6 +59,14 @@ DEFAULT_FNO_TICKERS: List[str] = [
 ]
 DEFAULT_FNO_TICKERS = list(dict.fromkeys(DEFAULT_FNO_TICKERS))
 
+TIMEFRAME_SPECS: List[Tuple[str, str, str]] = [
+    ("1mo", "5y", "Run Monthly Scanner"),
+    ("1w", "3y", "Run Weekly Scanner"),
+    ("1d", "1y", "Run Day Scanner"),
+    ("30m", "30d", "Run 30min Scanner"),
+    ("5m", "5d", "Run 5min Scanner"),
+]
+
 SIGNAL_COLUMNS: List[str] = [
     "Ticker",
     "Timeframe",
@@ -68,6 +82,15 @@ SIGNAL_COLUMNS: List[str] = [
     "RiskPct",
     "StructPos",
     "Source",
+]
+
+OPEN_RSS_FEEDS: List[Tuple[str, str]] = [
+    ("Moneycontrol", "https://www.moneycontrol.com/rss/latestnews.xml"),
+    ("Moneycontrol", "https://www.moneycontrol.com/rss/marketreports.xml"),
+    ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
+    ("Business Standard", "https://www.business-standard.com/rss/finance-103.rss"),
+    ("Mint", "https://www.livemint.com/rss/markets"),
+    ("Mint", "https://www.livemint.com/rss/companies"),
 ]
 
 
@@ -425,6 +448,37 @@ def attach_historical_scanner(
     return tabs
 
 
+def run_single_timeframe_scan(
+    timeframe: str,
+    tickers: List[str],
+    latest_only: bool = True,
+    include_intraday_fallback: bool = True,
+    batch_size: int = 40,
+) -> pd.DataFrame:
+    period_map = dict(ScannerConfig().timeframe_periods)
+    period = period_map.get(timeframe, "1y")
+    cfg = ScannerConfig(
+        tickers=list(tickers),
+        timeframe_periods={timeframe: period},
+        batch_size=batch_size,
+        latest_only=latest_only,
+        include_intraday_fallback=include_intraday_fallback,
+    )
+    ohlcv_map = fetch_batch_ohlcv(
+        tickers=cfg.tickers,
+        interval=timeframe,
+        period=period,
+        batch_size=cfg.batch_size,
+    )
+    return scan_timeframe_candles(
+        ohlcv_by_ticker=ohlcv_map,
+        timeframe=timeframe,
+        config=cfg,
+        latest_only=cfg.latest_only,
+        now_ist=datetime.now(IST),
+    )
+
+
 def run_scanner(
     config: Optional[ScannerConfig] = None,
     uploaded_ref_df: Optional[pd.DataFrame] = None,
@@ -470,53 +524,127 @@ def run_scanner(
     )
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def _cached_fin1_scan(
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_single_tf_scan(
+    timeframe: str,
     tickers_tuple: tuple,
     latest_only: bool,
-    include_intraday_fallback: bool,
-) -> Dict[str, pd.DataFrame]:
-    cfg = ScannerConfig(
+    include_fallback: bool,
+) -> pd.DataFrame:
+    return run_single_timeframe_scan(
+        timeframe=timeframe,
         tickers=list(tickers_tuple),
         latest_only=latest_only,
-        include_intraday_fallback=include_intraday_fallback,
+        include_intraday_fallback=include_fallback,
     )
-    return run_scanner(config=cfg)
 
 
-def render_fin1_scanner_tab() -> None:
-    now_ist = datetime.now(IST)
-    st.subheader("Fin1 Multi-Timeframe Scanner")
-    st.caption(f"IST Clock: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')}")
-
-    max_tickers = st.slider(
-        "Tickers to scan (lower = faster)",
-        min_value=10,
-        max_value=len(DEFAULT_FNO_TICKERS),
-        value=min(50, len(DEFAULT_FNO_TICKERS)),
-        step=10,
-        key="fin1_max_tickers",
-    )
-    latest_only = st.checkbox("Latest bar / live intraday only", value=True, key="fin1_latest_only")
-    include_fallback = st.checkbox("Fallback to latest market session when closed", value=True, key="fin1_fallback")
-
-    if st.button("Run Fin1 Scanner", type="primary", key="fin1_run_btn"):
-        selected = tuple(DEFAULT_FNO_TICKERS[:max_tickers])
-        with st.spinner("Scanning multi-timeframe F&O signals..."):
-            tabs = _cached_fin1_scan(selected, latest_only, include_fallback)
-
-        st.write(
-            "Signal counts:",
-            {k: len(v) for k, v in tabs.items() if k in {"5m", "30m", "1d", "1w", "1mo", "all"}},
-        )
-        all_df = tabs.get("all", pd.DataFrame(columns=SIGNAL_COLUMNS))
-        st.dataframe(all_df, use_container_width=True, hide_index=True)
-
-        if not all_df.empty:
-            st.download_button(
-                "Download Fin1 Signals CSV",
-                all_df.to_csv(index=False).encode("utf-8"),
-                file_name="fin1_scanner_signals.csv",
-                mime="text/csv",
-                key="fin1_download_csv",
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_realtime_stock_chart_data(ticker: str, interval: str = "5m", period: str = "5d") -> pd.DataFrame:
+    yf_logger = logging.getLogger("yfinance")
+    prev = yf_logger.level
+    yf_logger.setLevel(logging.CRITICAL)
+    try:
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            raw = yf.download(
+                tickers=ticker,
+                period=period,
+                interval=interval,
+                auto_adjust=False,
+                progress=False,
+                threads=False,
             )
+        return _normalize_single_ohlcv(raw)
+    finally:
+        yf_logger.setLevel(prev)
+
+
+def render_realtime_stock_chart(
+    ticker: str,
+    interval: str = "5m",
+    period: str = "5d",
+    stop_loss: Optional[float] = None,
+    target_1r: Optional[float] = None,
+    target_2r: Optional[float] = None,
+) -> None:
+    df = fetch_realtime_stock_chart_data(ticker=ticker, interval=interval, period=period)
+    if df.empty:
+        st.warning(f"No real-time OHLC bars returned for {ticker} ({interval}).")
+        return
+
+    latest_close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) > 1 else latest_close
+    pct_change = ((latest_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
+    last_bar_time = df.index[-1].strftime("%Y-%m-%d %H:%M %Z")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Stock", ticker)
+    m2.metric("Last Traded / Bar Close", f"₹{latest_close:,.2f}", f"{pct_change:+.2f}%")
+    m3.metric("Interval / Window", f"{interval} ({period})")
+    m4.metric("Latest Bar (IST)", last_bar_time)
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.05,
+        row_heights=[0.74, 0.26],
+    )
+
+    fig.add_trace(
+        go.Candlestick(
+            x=df.index,
+            open=df["Open"],
+            high=df["High"],
+            low=df["Low"],
+            close=df["Close"],
+            name=f"{ticker} ({interval})",
+            increasing_line_color="#059669",
+            increasing_fillcolor="#10b981",
+            decreasing_line_color="#dc2626",
+            decreasing_fillcolor="#ef4444",
+        ),
+        row=1,
+        col=1,
+    )
+
+    vol_colors = [
+        "#10b981" if float(c) >= float(o) else "#ef4444"
+        for o, c in zip(df["Open"], df["Close"])
+    ]
+    fig.add_trace(
+        go.Bar(
+            x=df.index,
+            y=df["Volume"],
+            name="Volume",
+            marker_color=vol_colors,
+            opacity=0.65,
+        ),
+        row=2,
+        col=1,
+    )
+
+    if stop_loss is not None and np.isfinite(stop_loss):
+        fig.add_hline(
+            y=float(stop_loss),
+            line_dash="dash",
+            line_color="#dc2626",
+            annotation_text=f"SL ₹{float(stop_loss):,.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+    if target_1r is not None and np.isfinite(target_1r):
+        fig.add_hline(
+            y=float(target_1r),
+            line_dash="dot",
+            line_color="#2563eb",
+            annotation_text=f"1R ₹{float(target_1r):,.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+    if target_2r is not None and np.isfinite(target_2r):
+        fig.add_hline(
+            y=float(target_2r
