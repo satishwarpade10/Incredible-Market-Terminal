@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 from io import BytesIO
 from numpy.lib.stride_tricks import sliding_window_view
 
-from daily_live_fno_scanner import render_daily_live_fno_scanner_tab
+from fin1 import render_fin1_scanner_tab
 
 # =========================================================
 # APP CONFIGURATION
@@ -687,7 +687,7 @@ st.title("📈 F&O PATTERN SCANNER")
 
 tab_pattern, tab_daily_live = st.tabs([
     "Historical Pattern Scanner",
-    "Daily Live F&O Scanner",
+    "Fin1 Live Scanner",
 ])
 
 with tab_pattern:
@@ -1056,7 +1056,7 @@ with tab_pattern:
             )
 
 with tab_daily_live:
-    render_daily_live_fno_scanner_tab()
+    render_fin1_scanner_tab()
 
 
 # =========================================================
