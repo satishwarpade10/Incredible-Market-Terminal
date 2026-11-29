@@ -1,46 +1,136 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import yfinance as yf
-import requests
-import plotly.graph_objects as go
-
-from bs4 import BeautifulSoup
+from datetime import datetime
 from io import BytesIO
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+import yfinance as yf
+from bs4 import BeautifulSoup
 from numpy.lib.stride_tricks import sliding_window_view
 
-from fin1 import render_fin1_scanner_tab
+from fin1 import (
+    DEFAULT_FNO_TICKERS,
+    render_daily_scanner_tab,
+    render_latest_financial_news_tab,
+)
 
 # =========================================================
-# APP CONFIGURATION
+# APP CONFIGURATION & PRO TERMINAL STYLING
 # =========================================================
 
 st.set_page_config(
-    page_title="F&O Pattern Scanner",
+    page_title="F&O Pattern & Daily Scanner Pro",
     page_icon="📈",
-    layout="wide"
+    layout="wide",
 )
 
+IST = ZoneInfo("Asia/Kolkata")
 PATTERN_LENGTH = 60
 TOP_MATCHES = 20
 DTW_SHORTLIST = 100
 HORIZONS = [5, 10, 20, 40, 60]
 
-st.markdown("""
+st.markdown(
+    """
 <style>
-.block-container {
-    padding-top: 1rem;
-    padding-bottom: 2rem;
-    max-width: 1200px;
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
 }
+
+.block-container {
+    padding-top: 1.1rem;
+    padding-bottom: 2.5rem;
+    max-width: 1280px;
+}
+
+.pro-hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #064e3b 100%);
+    color: #f8fafc;
+    padding: 1.25rem 1.5rem;
+    border-radius: 14px;
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    margin-bottom: 1rem;
+    box-shadow: 0 10px 25px -10px rgba(15, 23, 42, 0.35);
+}
+
+.pro-hero-title {
+    font-size: 1.65rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin: 0;
+    color: #ffffff;
+}
+
+.pro-hero-sub {
+    font-size: 0.9rem;
+    color: #cbd5e1;
+    margin-top: 0.35rem;
+}
+
+.pro-pill {
+    display: inline-block;
+    background: rgba(16, 185, 129, 0.18);
+    color: #6ee7b7;
+    border: 1px solid rgba(110, 231, 183, 0.35);
+    padding: 0.2rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    margin-top: 0.6rem;
+}
+
+[data-testid="stMetric"] {
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    padding: 0.85rem 1rem;
+    border-radius: 12px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+[data-testid="stMetricValue"] {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+[data-testid="stDataFrame"] {
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    overflow: hidden;
+}
+
 .stButton button {
     width: 100%;
-    min-height: 48px;
-    font-weight: bold;
+    min-height: 44px;
+    font-weight: 600;
     border-radius: 10px;
 }
+
+button[kind="primary"] {
+    background: linear-gradient(135deg, #059669 0%, #047857 100%);
+    border: none;
+}
+
+.stTabs [data-baseweb="tab-list"] {
+    gap: 0.5rem;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 0.25rem;
+}
+
+.stTabs [data-baseweb="tab"] {
+    border-radius: 9px 9px 0 0;
+    padding: 0.55rem 1rem;
+    font-weight: 600;
+}
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
 # =========================================================
@@ -49,17 +139,14 @@ st.markdown("""
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fno_symbols():
-
     url = (
         "https://www.nseindia.com/static/"
         "products-services/equity-derivatives-contract-information"
     )
-
     headers = {
         "User-Agent": "Mozilla/5.0 Chrome/130.0 Safari/537.36",
-        "Referer": "https://www.nseindia.com/"
+        "Referer": "https://www.nseindia.com/",
     }
-
     session = requests.Session()
     session.headers.update(headers)
 
@@ -67,18 +154,15 @@ def get_fno_symbols():
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
-
     links = [
         a["href"]
         for a in soup.find_all("a", href=True)
         if "fo_mktlots" in a["href"].lower()
     ]
-
     if not links:
         raise RuntimeError("NSE F&O stock list was not found.")
 
     csv_url = links[0]
-
     if csv_url.startswith("/"):
         csv_url = "https://www.nseindia.com" + csv_url
     elif csv_url.startswith("//"):
@@ -88,38 +172,31 @@ def get_fno_symbols():
     raw.raise_for_status()
 
     table = pd.read_csv(BytesIO(raw.content))
-
-    table.columns = [
-        str(c).strip().upper()
-        for c in table.columns
-    ]
-
-    symbol_col = next(
-        c for c in table.columns
-        if "SYMBOL" in c
-    )
+    table.columns = [str(c).strip().upper() for c in table.columns]
+    symbol_col = next(c for c in table.columns if "SYMBOL" in c)
 
     section = table.apply(
-        lambda row: row.astype(str).str.contains(
-            "Individual Securities",
-            case=False
-        ).any(),
-        axis=1
+        lambda row: row.astype(str).str.contains("Individual Securities", case=False).any(),
+        axis=1,
     )
-
     if not section.any():
         raise RuntimeError("NSE file format changed.")
 
     start = section[section].index[0]
-
     rows = table.loc[start:].iloc[1:]
-
     symbols = rows[symbol_col].dropna().astype(str).str.strip()
 
-    return sorted(set(
-        s for s in symbols
-        if s and s.upper() not in ("NAN", "SYMBOL")
-    ))
+    return sorted(
+        set(s for s in symbols if s and s.upper() not in ("NAN", "SYMBOL"))
+    )
+
+
+def get_fno_symbols_safe():
+    try:
+        return get_fno_symbols(), True
+    except Exception:
+        fallback = sorted(set(t.replace(".NS", "") for t in DEFAULT_FNO_TICKERS))
+        return fallback, False
 
 
 # =========================================================
@@ -128,26 +205,21 @@ def get_fno_symbols():
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_history(symbol):
-
     df = yf.download(
         symbol + ".NS",
         period="max",
         interval="1d",
         auto_adjust=True,
         progress=False,
-        threads=False
+        threads=False,
     )
-
     if df.empty:
         return pd.DataFrame()
 
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    required = [
-        "Open", "High", "Low", "Close", "Volume"
-    ]
-
+    required = ["Open", "High", "Low", "Close", "Volume"]
     if not all(c in df.columns for c in required):
         return pd.DataFrame()
 
@@ -156,41 +228,30 @@ def load_history(symbol):
     df = df.dropna()
     df = df[~df.index.duplicated(keep="last")]
     df = df.sort_index()
-
     return df
 
 
 def clean_index(df):
-
     out = df.copy()
     out.index = pd.to_datetime(out.index)
-
     if out.index.tz is not None:
         out.index = out.index.tz_localize(None)
-
     return out.sort_index()
 
 
 def make_timeframes(df):
-
     df = clean_index(df)
-
     aggregation = {
         "Open": "first",
         "High": "max",
         "Low": "min",
         "Close": "last",
-        "Volume": "sum"
+        "Volume": "sum",
     }
-
     return {
         "1D": df,
-        "1W": df.resample("W-FRI").agg(
-            aggregation
-        ).dropna(),
-        "1M": df.resample("ME").agg(
-            aggregation
-        ).dropna()
+        "1W": df.resample("W-FRI").agg(aggregation).dropna(),
+        "1M": df.resample("ME").agg(aggregation).dropna(),
     }
 
 
@@ -199,46 +260,25 @@ def make_timeframes(df):
 # =========================================================
 
 def get_reference_pattern(df, timeframe, end_date=None):
-
     df = clean_index(df)
-
     today = pd.Timestamp.now().normalize()
 
     if end_date is not None:
-        df = df[
-            df.index.normalize() <= pd.Timestamp(end_date)
-        ]
-
-    # Exclude unfinished candles
+        df = df[df.index.normalize() <= pd.Timestamp(end_date)]
 
     if timeframe == "1D":
-
-        df = df[
-            df.index.normalize() < today
-        ]
-
+        df = df[df.index.normalize() < today]
     elif timeframe == "1W":
-
-        week_start = today - pd.Timedelta(
-            days=today.weekday()
-        )
-
+        week_start = today - pd.Timedelta(days=today.weekday())
         df = df[df.index < week_start]
-
     elif timeframe == "1M":
-
         df = df[
-            (df.index.year < today.year) |
-            (
-                (df.index.year == today.year) &
-                (df.index.month < today.month)
-            )
+            (df.index.year < today.year)
+            | ((df.index.year == today.year) & (df.index.month < today.month))
         ]
 
     if len(df) < PATTERN_LENGTH:
-        raise ValueError(
-            "Not enough completed candles for this timeframe."
-        )
+        raise ValueError("Not enough completed candles for this timeframe.")
 
     return df.tail(PATTERN_LENGTH).copy()
 
@@ -248,32 +288,20 @@ def get_reference_pattern(df, timeframe, end_date=None):
 # =========================================================
 
 def dtw_distance(a, b, window=8):
-
     n = len(a)
     m = len(b)
-
     w = max(window, abs(n - m))
 
-    matrix = np.full(
-        (n + 1, m + 1),
-        np.inf
-    )
-
+    matrix = np.full((n + 1, m + 1), np.inf)
     matrix[0, 0] = 0
 
     for i in range(1, n + 1):
-
-        for j in range(
-            max(1, i - w),
-            min(m, i + w) + 1
-        ):
-
+        for j in range(max(1, i - w), min(m, i + w) + 1):
             cost = abs(a[i - 1] - b[j - 1])
-
             matrix[i, j] = cost + min(
                 matrix[i - 1, j],
                 matrix[i, j - 1],
-                matrix[i - 1, j - 1]
+                matrix[i - 1, j - 1],
             )
 
     return matrix[n, m] / (n + m)
@@ -283,64 +311,34 @@ def dtw_distance(a, b, window=8):
 # HISTORICAL PATTERN SCANNER
 # =========================================================
 
-def scan_timeframe(
-    timeframe,
-    reference,
-    all_data,
-    reference_pattern
-):
-
-    target = reference_pattern[
-        ["Open", "High", "Low", "Close"]
-    ].to_numpy(dtype=float)
-
+def scan_timeframe(timeframe, reference, all_data, reference_pattern):
+    target = reference_pattern[["Open", "High", "Low", "Close"]].to_numpy(dtype=float)
     if len(target) != PATTERN_LENGTH:
         raise ValueError("Invalid reference pattern.")
-
     if target[0, 3] <= 0:
         raise ValueError("Invalid reference price.")
 
     target_norm = target / target[0, 3] - 1
-
     target_close = target_norm[:, 3]
-
     target_start = reference_pattern.index[0]
 
     candidates = []
-
     total_windows = 0
 
     for symbol, frames in all_data.items():
-
         df = clean_index(frames[timeframe])
-
         if len(df) < PATTERN_LENGTH:
             continue
 
-        values = df[
-            ["Open", "High", "Low", "Close"]
-        ].to_numpy(dtype=float)
-
+        values = df[["Open", "High", "Low", "Close"]].to_numpy(dtype=float)
         if not np.isfinite(values).all():
             continue
 
-        windows = sliding_window_view(
-            values,
-            window_shape=PATTERN_LENGTH,
-            axis=0
-        ).transpose(0, 2, 1)
-
+        windows = sliding_window_view(values, window_shape=PATTERN_LENGTH, axis=0).transpose(0, 2, 1)
         starts = np.arange(len(windows))
-
         ends = starts + PATTERN_LENGTH - 1
 
-        # Critical: historical windows must finish
-        # before the reference pattern starts.
-
-        eligible = np.asarray(
-            df.index[PATTERN_LENGTH - 1:] < target_start
-        )
-
+        eligible = np.asarray(df.index[PATTERN_LENGTH - 1 :] < target_start)
         windows = windows[eligible]
         starts = starts[eligible]
         ends = ends[eligible]
@@ -349,19 +347,10 @@ def scan_timeframe(
             continue
 
         total_windows += len(windows)
-
         base = windows[:, :1, 3:4]
-
         valid = base[:, 0, 0] != 0
-
-        normalized = (
-            windows /
-            np.where(base == 0, np.nan, base)
-        ) - 1
-
-        valid &= np.isfinite(normalized).all(
-            axis=(1, 2)
-        )
+        normalized = (windows / np.where(base == 0, np.nan, base)) - 1
+        valid &= np.isfinite(normalized).all(axis=(1, 2))
 
         if not valid.any():
             continue
@@ -370,193 +359,100 @@ def scan_timeframe(
         starts = starts[valid]
         ends = ends[valid]
 
-        # Structure similarity
-
-        target_z = (
-            target_close - target_close.mean()
-        ) / (target_close.std() + 1e-9)
-
+        target_z = (target_close - target_close.mean()) / (target_close.std() + 1e-9)
         window_close = normalized[:, :, 3]
-
-        window_z = (
-            window_close -
-            window_close.mean(axis=1, keepdims=True)
-        ) / (
+        window_z = (window_close - window_close.mean(axis=1, keepdims=True)) / (
             window_close.std(axis=1, keepdims=True) + 1e-9
         )
 
-        structure_error = np.mean(
-            np.abs(window_z - target_z[None, :]),
-            axis=1
-        )
+        structure_error = np.mean(np.abs(window_z - target_z[None, :]), axis=1)
+        candle_error = np.mean(np.abs(normalized - target_norm[None, :, :]), axis=(1, 2))
 
-        # OHLC candle similarity
-
-        candle_error = np.mean(
-            np.abs(
-                normalized - target_norm[None, :, :]
-            ),
-            axis=(1, 2)
-        )
-
-        # Fast screening
-
-        fast_score = (
-            0.40 * structure_error +
-            0.30 * candle_error
-        )
-
-        shortlist = np.argsort(fast_score)[
-            :DTW_SHORTLIST
-        ]
+        fast_score = 0.40 * structure_error + 0.30 * candle_error
+        shortlist = np.argsort(fast_score)[:DTW_SHORTLIST]
 
         for ix in shortlist:
-
-            candidates.append({
-                "Stock": symbol,
-                "Start_Index": int(starts[ix]),
-                "End_Index": int(ends[ix]),
-                "Structure_Error": float(
-                    structure_error[ix]
-                ),
-                "Candle_Error": float(
-                    candle_error[ix]
-                )
-            })
+            candidates.append(
+                {
+                    "Stock": symbol,
+                    "Start_Index": int(starts[ix]),
+                    "End_Index": int(ends[ix]),
+                    "Structure_Error": float(structure_error[ix]),
+                    "Candle_Error": float(candle_error[ix]),
+                }
+            )
 
     if not candidates:
         return pd.DataFrame(), total_windows
 
     candidates = sorted(
         candidates,
-        key=lambda x: (
-            0.40 * x["Structure_Error"] +
-            0.30 * x["Candle_Error"]
-        )
+        key=lambda x: 0.40 * x["Structure_Error"] + 0.30 * x["Candle_Error"],
     )[:DTW_SHORTLIST]
 
     results = []
-
     for item in candidates:
-
         symbol = item["Stock"]
-
         df = clean_index(all_data[symbol][timeframe])
-
         start = item["Start_Index"]
         end = item["End_Index"]
 
-        historical = df.iloc[
-            start:end + 1
-        ]
+        historical = df.iloc[start : end + 1]
+        hist_values = historical[["Open", "High", "Low", "Close"]].to_numpy(dtype=float)
+        hist_norm = (hist_values / hist_values[0, 3]) - 1
+        dtw_error = dtw_distance(target_close, hist_norm[:, 3])
 
-        hist_values = historical[
-            ["Open", "High", "Low", "Close"]
-        ].to_numpy(dtype=float)
-
-        hist_norm = (
-            hist_values / hist_values[0, 3]
-        ) - 1
-
-        dtw_error = dtw_distance(
-            target_close,
-            hist_norm[:, 3]
-        )
-
-        score = (
-            0.40 * item["Structure_Error"] +
-            0.30 * item["Candle_Error"] +
-            0.30 * dtw_error
-        )
-
-        entry = float(
-            historical["Close"].iloc[-1]
-        )
+        score = 0.40 * item["Structure_Error"] + 0.30 * item["Candle_Error"] + 0.30 * dtw_error
+        entry = float(historical["Close"].iloc[-1])
 
         row = {
             "Stock": symbol,
-            "Pattern_Start": str(
-                historical.index[0].date()
-            ),
-            "Pattern_End": str(
-                historical.index[-1].date()
-            ),
+            "Pattern_Start": str(historical.index[0].date()),
+            "Pattern_End": str(historical.index[-1].date()),
             "Similarity_Score": round(score, 6),
-            "Structure_Error": round(
-                item["Structure_Error"], 6
-            ),
-            "Candle_Error": round(
-                item["Candle_Error"], 6
-            ),
+            "Structure_Error": round(item["Structure_Error"], 6),
+            "Candle_Error": round(item["Candle_Error"], 6),
             "DTW_Error": round(dtw_error, 6),
             "_Start_Index": start,
-            "_End_Index": end
+            "_End_Index": end,
         }
 
-        # Historical future close returns
-
         for horizon in HORIZONS:
-
             future_index = end + horizon
-
             if future_index < len(df) and entry > 0:
-
-                future_close = float(
-                    df["Close"].iloc[future_index]
-                )
-
-                row[f"After_{horizon}"] = round(
-                    (future_close / entry - 1) * 100,
-                    2
-                )
-
+                future_close = float(df["Close"].iloc[future_index])
+                row[f"After_{horizon}"] = round((future_close / entry - 1) * 100, 2)
             else:
                 row[f"After_{horizon}"] = np.nan
 
         results.append(row)
 
-    result = pd.DataFrame(results)
-
-    result = result.sort_values(
-        "Similarity_Score",
-        ascending=True
-    ).head(TOP_MATCHES).reset_index(drop=True)
-
+    result = (
+        pd.DataFrame(results)
+        .sort_values("Similarity_Score", ascending=True)
+        .head(TOP_MATCHES)
+        .reset_index(drop=True)
+    )
     return result, total_windows
 
 
 # =========================================================
-# NORMALIZED OHLC FOR VISUAL COMPARISON
+# VISUALIZATION HELPERS
 # =========================================================
 
 def normalized_ohlc(df):
-
     out = df.copy()
-
     base = float(out["Close"].iloc[0])
-
     if base <= 0:
         return out
-
     for column in ["Open", "High", "Low", "Close"]:
-
-        out[column] = (
-            out[column] / base - 1
-        ) * 100
-
+        out[column] = (out[column] / base - 1) * 100
     return out
 
 
-# =========================================================
-# CANDLESTICK CHART
-# =========================================================
-
 def candle_chart(df, title):
-
     chart_data = normalized_ohlc(df)
-
     fig = go.Figure()
-
     fig.add_trace(
         go.Candlestick(
             x=chart_data.index,
@@ -564,10 +460,13 @@ def candle_chart(df, title):
             high=chart_data["High"],
             low=chart_data["Low"],
             close=chart_data["Close"],
-            name="OHLC"
+            name="OHLC",
+            increasing_line_color="#059669",
+            increasing_fillcolor="#10b981",
+            decreasing_line_color="#dc2626",
+            decreasing_fillcolor="#ef4444",
         )
     )
-
     fig.update_layout(
         title=title,
         height=380,
@@ -575,323 +474,159 @@ def candle_chart(df, title):
         yaxis_title="Change from first close (%)",
         xaxis_rangeslider_visible=False,
         template="plotly_white",
-        margin=dict(l=10, r=10, t=55, b=10)
+        margin=dict(l=12, r=12, t=50, b=12),
     )
-
     return fig
 
 
-# =========================================================
-# OVERLAY CHART
-# =========================================================
-
 def overlay_chart(reference_df, historical_df, title):
-
-    ref = (
-        reference_df["Close"] /
-        reference_df["Close"].iloc[0] - 1
-    ) * 100
-
-    hist = (
-        historical_df["Close"] /
-        historical_df["Close"].iloc[0] - 1
-    ) * 100
+    ref = (reference_df["Close"] / reference_df["Close"].iloc[0] - 1) * 100
+    hist = (historical_df["Close"] / historical_df["Close"].iloc[0] - 1) * 100
 
     fig = go.Figure()
-
-    fig.add_trace(
-        go.Scatter(
-            x=list(range(len(ref))),
-            y=ref,
-            mode="lines",
-            name="Reference pattern"
-        )
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=list(range(len(hist))),
-            y=hist,
-            mode="lines",
-            name="Historical pattern"
-        )
-    )
-
+    fig.add_trace(go.Scatter(x=list(range(len(ref))), y=ref, mode="lines", name="Reference pattern", line=dict(color="#0f172a", width=2.4)))
+    fig.add_trace(go.Scatter(x=list(range(len(hist))), y=hist, mode="lines", name="Historical pattern", line=dict(color="#059669", width=2.2)))
     fig.update_layout(
         title=title,
         height=330,
         xaxis_title="Candle number",
         yaxis_title="Change from first close (%)",
-        template="plotly_white"
+        template="plotly_white",
+        margin=dict(l=12, r=12, t=50, b=12),
     )
-
     return fig
 
 
-# =========================================================
-# HISTORICAL FUTURE MOVEMENT CHART
-# =========================================================
-
 def future_chart(df, end_index, title):
-
     start = end_index - PATTERN_LENGTH + 1
-
-    segment = df.iloc[
-        start:min(len(df), end_index + 61)
-    ]
-
+    segment = df.iloc[start : min(len(df), end_index + 61)]
     if segment.empty:
         return go.Figure()
 
     base = float(segment["Close"].iloc[0])
-
-    change = (
-        segment["Close"] / base - 1
-    ) * 100
-
+    change = (segment["Close"] / base - 1) * 100
     x = np.arange(len(change))
 
     fig = go.Figure()
-
-    fig.add_trace(
-        go.Scatter(
-            x=x,
-            y=change,
-            mode="lines",
-            name="Historical close movement"
-        )
-    )
-
-    fig.add_vline(
-        x=PATTERN_LENGTH - 1,
-        line_dash="dash",
-        annotation_text="Historical pattern ends"
-    )
-
+    fig.add_trace(go.Scatter(x=x, y=change, mode="lines", name="Historical close movement", line=dict(color="#2563eb", width=2.2)))
+    fig.add_vline(x=PATTERN_LENGTH - 1, line_dash="dash", line_color="#64748b", annotation_text="Historical pattern ends")
     fig.update_layout(
         title=title,
         height=300,
         xaxis_title="Candles",
         yaxis_title="Change from pattern start (%)",
-        template="plotly_white"
+        template="plotly_white",
+        margin=dict(l=12, r=12, t=50, b=12),
     )
-
     return fig
 
 
 # =========================================================
-# APPLICATION INTERFACE
+# HEADER & TABS
 # =========================================================
 
-st.title("📈 F&O PATTERN SCANNER")
+now_ist = datetime.now(IST)
+st.markdown(
+    f"""
+<div class="pro-hero">
+    <div class="pro-hero-title">📈 F&amp;O Market Terminal &amp; Pattern Scanner</div>
+    <div class="pro-hero-sub">NSE Futures &amp; Options multi-timeframe scanner, real-time shortlisted stock charts, DTW historical matching, and open financial news</div>
+    <div class="pro-pill">IST Live: {now_ist.strftime('%d %b %Y • %H:%M:%S IST')}</div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
 
-tab_pattern, tab_daily_live = st.tabs([
+tab_pattern, tab_daily_live, tab_news = st.tabs([
     "Historical Pattern Scanner",
-    "Fin1 Live Scanner",
+    "Daily Live Scanner",
+    "Latest Financial News",
 ])
 
 with tab_pattern:
-
-    st.caption(
-        "Historical NSE F&O pattern matching using real OHLC data"
-    )
-
+    st.caption("Historical NSE F&O pattern matching using real OHLC data")
     st.info(
-        "The scanner compares 60 completed candles against "
-        "earlier historical NSE F&O patterns. "
+        "The scanner compares 60 completed candles against earlier historical NSE F&O patterns. "
         "Historical similarity is not a prediction."
     )
 
-    try:
-
-        symbols = get_fno_symbols()
-
-        st.success(
-            f"NSE F&O stocks loaded: {len(symbols)}"
-        )
-
-    except Exception as error:
-
-        st.error(
-            f"Unable to load the official NSE F&O list: {error}"
-        )
-
-        st.stop()
-
-
-    # User inputs
+    symbols, is_live_nse = get_fno_symbols_safe()
+    if is_live_nse:
+        st.success(f"NSE F&O stocks loaded: {len(symbols)}")
+    else:
+        st.caption(f"Using built-in F&O universe ({len(symbols)} stocks)")
 
     c1, c2 = st.columns(2)
-
     with c1:
-
-        default_index = (
-            symbols.index("SBICARD")
-            if "SBICARD" in symbols else 0
-        )
-
-        reference = st.selectbox(
-            "Reference stock",
-            symbols,
-            index=default_index
-        )
-
+        default_index = symbols.index("SBICARD") if "SBICARD" in symbols else 0
+        reference = st.selectbox("Reference stock", symbols, index=default_index)
     with c2:
+        timeframes = st.multiselect("Select timeframe", ["1D", "1W", "1M"], default=["1D"])
 
-        timeframes = st.multiselect(
-            "Select timeframe",
-            ["1D", "1W", "1M"],
-            default=["1D"]
-        )
+    end_date = st.date_input("Reference pattern ending date (optional)", value=None)
+    st.caption("Leave the date empty to use the latest completed candles.")
 
-    end_date = st.date_input(
-        "Reference pattern ending date (optional)",
-        value=None
-    )
-
-    st.caption(
-        "Leave the date empty to use the latest completed candles."
-    )
-
-    run = st.button(
-        "🔍 FIND HISTORICAL MATCHES",
-        type="primary",
-        use_container_width=True
-    )
-
-
-    # =========================================================
-    # RUN SCANNER
-    # =========================================================
+    run = st.button("🔍 FIND HISTORICAL MATCHES", type="primary", use_container_width=True)
 
     if run:
-
         if not timeframes:
-
             st.error("Please select at least one timeframe.")
-
             st.stop()
 
         all_data = {}
         errors = []
-
         progress = st.progress(0)
-
         status = st.empty()
 
-        with st.spinner(
-            "Downloading historical OHLC data..."
-        ):
-
+        with st.spinner("Downloading historical OHLC data..."):
             for i, symbol in enumerate(symbols):
-
-                status.write(
-                    f"Downloading {symbol} ({i + 1}/{len(symbols)})"
-                )
-
+                status.write(f"Downloading {symbol} ({i + 1}/{len(symbols)})")
                 try:
-
                     data = load_history(symbol)
-
                     if not data.empty and len(data) >= 100:
-
                         all_data[symbol] = make_timeframes(data)
-
                 except Exception as error:
-
-                    errors.append(
-                        f"{symbol}: {str(error)[:100]}"
-                    )
-
-                progress.progress(
-                    (i + 1) / len(symbols)
-                )
+                    errors.append(f"{symbol}: {str(error)[:100]}")
+                progress.progress((i + 1) / len(symbols))
 
         status.empty()
 
         if reference not in all_data:
-
-            st.error(
-                f"No usable historical data for {reference}."
-            )
-
+            st.error(f"No usable historical data for {reference}.")
             st.stop()
 
-        st.success(
-            f"Historical data ready for {len(all_data)} stocks."
-        )
-
+        st.success(f"Historical data ready for {len(all_data)} stocks.")
         if errors:
-
-            st.warning(
-                f"{len(errors)} stocks could not be downloaded. "
-                "Results may not include every F&O stock."
-            )
+            st.warning(f"{len(errors)} stocks could not be downloaded. Results may not include every F&O stock.")
 
         combined_results = []
 
-        # Scan each selected timeframe
-
         for timeframe in timeframes:
-
             st.divider()
-
-            st.header(
-                f"{timeframe} Historical Pattern Results"
-            )
+            st.header(f"{timeframe} Historical Pattern Results")
 
             try:
-
-                reference_pattern = get_reference_pattern(
-                    all_data[reference][timeframe],
-                    timeframe,
-                    end_date
-                )
-
-                st.subheader(
-                    f"Current reference: {reference}"
-                )
-
+                reference_pattern = get_reference_pattern(all_data[reference][timeframe], timeframe, end_date)
+                st.subheader(f"Current reference: {reference}")
                 st.caption(
-                    f"{reference_pattern.index[0].date()} "
-                    f"to {reference_pattern.index[-1].date()} "
+                    f"{reference_pattern.index[0].date()} to {reference_pattern.index[-1].date()} "
                     f"| {len(reference_pattern)} candles"
                 )
-
                 st.plotly_chart(
-                    candle_chart(
-                        reference_pattern,
-                        f"{reference} — Current 60-Candle Pattern ({timeframe})"
-                    ),
-                    use_container_width=True
+                    candle_chart(reference_pattern, f"{reference} — Current 60-Candle Pattern ({timeframe})"),
+                    use_container_width=True,
                 )
 
-                with st.spinner(
-                    f"Searching historical {timeframe} patterns..."
-                ):
+                with st.spinner(f"Searching historical {timeframe} patterns..."):
+                    result, total = scan_timeframe(timeframe, reference, all_data, reference_pattern)
 
-                    result, total = scan_timeframe(
-                        timeframe,
-                        reference,
-                        all_data,
-                        reference_pattern
-                    )
-
-                st.metric(
-                    "Historical windows screened",
-                    f"{total:,}"
-                )
+                st.metric("Historical windows screened", f"{total:,}")
 
                 if result.empty:
-
-                    st.warning(
-                        "No eligible historical matches found."
-                    )
-
+                    st.warning("No eligible historical matches found.")
                     continue
 
                 st.subheader("Top 20 Historical Matches")
-
                 display_columns = [
                     "Stock",
                     "Pattern_Start",
@@ -899,60 +634,31 @@ with tab_pattern:
                     "Similarity_Score",
                     "Structure_Error",
                     "Candle_Error",
-                    "DTW_Error"
-                ] + [
-                    f"After_{h}" for h in HORIZONS
-                ]
+                    "DTW_Error",
+                ] + [f"After_{h}" for h in HORIZONS]
 
-                st.dataframe(
-                    result[display_columns],
-                    use_container_width=True,
-                    hide_index=True
-                )
+                st.dataframe(result[display_columns], use_container_width=True, hide_index=True)
 
                 st.download_button(
                     f"Download {timeframe} results CSV",
-                    result[display_columns].to_csv(
-                        index=False
-                    ).encode("utf-8"),
+                    result[display_columns].to_csv(index=False).encode("utf-8"),
                     file_name=f"{reference}_{timeframe}_matches.csv",
                     mime="text/csv",
-                    key=f"download_{timeframe}"
+                    key=f"download_{timeframe}",
                 )
 
-                combined_results.append(
-                    result.assign(Timeframe=timeframe)
-                )
-
-                # =============================================
-                # VISUAL HISTORICAL COMPARISONS
-                # =============================================
+                combined_results.append(result.assign(Timeframe=timeframe))
 
                 st.divider()
-
-                st.header(
-                    f"📊 Visual Comparison — {timeframe}"
-                )
-
-                st.caption(
-                    "Expand each historical match to compare its "
-                    "actual OHLC candles with the reference."
-                )
+                st.header(f"📊 Visual Comparison — {timeframe}")
+                st.caption("Expand each historical match to compare its actual OHLC candles with the reference.")
 
                 for rank, row in result.iterrows():
-
                     symbol = row["Stock"]
-
-                    historical_df = clean_index(
-                        all_data[symbol][timeframe]
-                    )
-
+                    historical_df = clean_index(all_data[symbol][timeframe])
                     start = int(row["_Start_Index"])
                     end = int(row["_End_Index"])
-
-                    match_pattern = historical_df.iloc[
-                        start:end + 1
-                    ].copy()
+                    match_pattern = historical_df.iloc[start : end + 1].copy()
 
                     label = (
                         f"Match {rank + 1}: {symbol} | "
@@ -960,118 +666,63 @@ with tab_pattern:
                         f"{row['Pattern_Start']} to {row['Pattern_End']}"
                     )
 
-                    with st.expander(
-                        label,
-                        expanded=(rank == 0)
-                    ):
-
+                    with st.expander(label, expanded=(rank == 0)):
                         left, right = st.columns(2)
-
                         with left:
-
                             st.plotly_chart(
-                                candle_chart(
-                                    reference_pattern,
-                                    f"Reference: {reference}"
-                                ),
+                                candle_chart(reference_pattern, f"Reference: {reference}"),
                                 use_container_width=True,
-                                key=f"ref_{timeframe}_{rank}"
+                                key=f"ref_{timeframe}_{rank}",
                             )
-
                         with right:
-
                             st.plotly_chart(
-                                candle_chart(
-                                    match_pattern,
-                                    f"Historical: {symbol}"
-                                ),
+                                candle_chart(match_pattern, f"Historical: {symbol}"),
                                 use_container_width=True,
-                                key=f"hist_{timeframe}_{rank}"
+                                key=f"hist_{timeframe}_{rank}",
                             )
 
                         st.plotly_chart(
-                            overlay_chart(
-                                reference_pattern,
-                                match_pattern,
-                                "Normalized Pattern Shape Comparison"
-                            ),
+                            overlay_chart(reference_pattern, match_pattern, "Normalized Pattern Shape Comparison"),
                             use_container_width=True,
-                            key=f"overlay_{timeframe}_{rank}"
+                            key=f"overlay_{timeframe}_{rank}",
                         )
 
                         st.plotly_chart(
-                            future_chart(
-                                historical_df,
-                                end,
-                                f"{symbol} — Historical Pattern and Following Movement"
-                            ),
+                            future_chart(historical_df, end, f"{symbol} — Historical Pattern and Following Movement"),
                             use_container_width=True,
-                            key=f"future_{timeframe}_{rank}"
+                            key=f"future_{timeframe}_{rank}",
                         )
 
-                        st.subheader(
-                            "Historical subsequent price movement"
+                        st.subheader("Historical subsequent price movement")
+                        outcomes = pd.DataFrame(
+                            [{"After candles": h, "Close return (%)": row[f"After_{h}"]} for h in HORIZONS]
                         )
-
-                        outcomes = pd.DataFrame([{
-                            "After candles": h,
-                            "Close return (%)": row[f"After_{h}"]
-                        } for h in HORIZONS])
-
-                        st.dataframe(
-                            outcomes,
-                            use_container_width=True,
-                            hide_index=True
-                        )
+                        st.dataframe(outcomes, use_container_width=True, hide_index=True)
 
             except Exception as error:
-
-                st.error(
-                    f"{timeframe} scan failed: {error}"
-                )
-
-        # =============================================
-        # COMBINED DOWNLOAD
-        # =============================================
+                st.error(f"{timeframe} scan failed: {error}")
 
         if combined_results:
-
-            final_results = pd.concat(
-                combined_results,
-                ignore_index=True
-            )
-
+            final_results = pd.concat(combined_results, ignore_index=True)
             st.divider()
-
             st.header("Complete Historical Results")
-
             st.download_button(
                 "⬇️ Download all timeframe results",
-                final_results.drop(
-                    columns=["_Start_Index", "_End_Index"],
-                    errors="ignore"
-                ).to_csv(index=False).encode("utf-8"),
+                final_results.drop(columns=["_Start_Index", "_End_Index"], errors="ignore").to_csv(index=False).encode("utf-8"),
                 file_name=f"{reference}_complete_history.csv",
-                mime="text/csv"
+                mime="text/csv",
             )
 
 with tab_daily_live:
-    render_fin1_scanner_tab()
+    render_daily_scanner_tab()
 
+with tab_news:
+    render_latest_financial_news_tab(DEFAULT_FNO_TICKERS[:8])
 
 # =========================================================
 # FOOTER
 # =========================================================
 
 st.divider()
-
-st.caption(
-    "Data source: Yahoo Finance historical adjusted OHLC. "
-    "F&O universe: NSE official stock list where accessible."
-)
-
-st.caption(
-    "Similarity is a historical measurement, not a probability "
-    "of future price movement. This application is a research tool, "
-    "not investment advice."
-)
+st.caption("Data source: Yahoo Finance OHLC & open financial news RSS feeds (Moneycontrol, Business Standard, Mint).")
+st.caption("Historical pattern similarity and automated news aggregation are for research only, not investment advice.")
