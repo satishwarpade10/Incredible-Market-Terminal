@@ -4,7 +4,7 @@ import streamlit as st
 # Incredible Market Terminal — Firebase Phone OTP Login
 
 FIREBASE_CONFIG = {
-    "apiKey": "AIzaSyCsCyCnEaRJyALVlCX3zk3l0zuSRboAI1",
+    "apiKey": "AIzaSyCsCyCnEaRJyALVlCX3zk3l0zuSRboAI1Q",
     "authDomain": "incredible-market-terminal.firebaseapp.com",
     "projectId": "incredible-market-terminal",
     "storageBucket": "incredible-market-terminal.firebasestorage.app",
