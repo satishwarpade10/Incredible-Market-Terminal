@@ -367,6 +367,7 @@ def render_firebase_login():
     result = login_component(
         data={"firebaseConfig": FIREBASE_CONFIG},
         default={"auth": None},
+        on_auth_change=lambda: None,
         key="imt_firebase_phone_login",
         width="stretch",
         height=440,
