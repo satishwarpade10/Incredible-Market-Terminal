@@ -657,6 +657,15 @@ st.markdown(
 
 st.caption("Choose a workspace below. Each scanner runs independently, so you can explore results without leaving the terminal.")
 
+with st.expander("📱 Subscriber Login — Mobile OTP", expanded=False):
+    auth_data = render_firebase_login()
+
+    if auth_data:
+        st.success("Mobile number verified.")
+        st.caption(
+            f"Logged-in mobile: {auth_data.get('phoneNumber', '')}"
+        )
+
 (
     tab_pattern,
     tab_daily_live,
