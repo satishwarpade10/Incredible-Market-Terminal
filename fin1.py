@@ -1023,46 +1023,49 @@ def _ensure_subscription_state() -> None:
         }
 
 
+
 def _render_subscription_gate(
     module_key: str,
     title: str,
     subtitle: str,
     plans: List[Tuple[str, str, str]],
 ) -> bool:
-    _ensure_subscription_state()
-    state = st.session_state["paid_subscriptions"][module_key]
-
-    if state["active"]:
-        top_l, top_r = st.columns([3.5, 1.2])
-        with top_l:
-            st.success(f"Subscription Active: **{state['plan']}**")
-        with top_r:
-            if st.button("Change / Manage Plan", key=f"manage_sub_{module_key}"):
-                state["active"] = False
-                st.rerun()
-        return True
 
     st.markdown(f"### {title}")
     st.caption(subtitle)
-    st.warning("Subscription required to unlock this paid tab. Select a subscription plan below to activate access.")
+
+    st.warning(
+        "An active paid subscription is required to access this scanner."
+    )
 
     cols = st.columns(len(plans))
+
     for idx, (plan_name, price_label, billing_note) in enumerate(plans):
         with cols[idx]:
             st.markdown(
                 f"""
-                <div style="border:1px solid #cbd5e1;border-radius:12px;padding:1rem;background:#f8fafc;margin-bottom:0.6rem;">
-                    <div style="font-weight:700;font-size:1.02rem;color:#0f172a;">{plan_name}</div>
-                    <div style="font-weight:800;font-size:1.35rem;color:#059669;margin:0.3rem 0;">{price_label}</div>
-                    <div style="font-size:0.84rem;color:#475569;">{billing_note}</div>
+                <div style="border:1px solid #cbd5e1;
+                border-radius:12px;padding:1rem;
+                background:#f8fafc;margin-bottom:0.6rem;">
+                    <div style="font-weight:700;color:#0f172a;">
+                        {plan_name}
+                    </div>
+                    <div style="font-weight:800;font-size:1.35rem;
+                    color:#059669;margin:0.3rem 0;">
+                        {price_label}
+                    </div>
+                    <div style="font-size:0.84rem;color:#475569;">
+                        {billing_note}
+                    </div>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
-            if st.button(f"Subscribe — {price_label}", type="primary", key=f"sub_btn_{module_key}_{idx}"):
-                state["active"] = True
-                state["plan"] = f"{plan_name} ({price_label})"
-                st.rerun()
+
+    st.info(
+        "Secure payment and subscription verification are being connected. "
+        "Paid scanner access will unlock only after payment verification."
+    )
 
     return False
 
