@@ -156,6 +156,7 @@ def create_order(
 
 # ---------- Verify payment ----------
 
+
 def activate_subscription(order_id, payment_id):
     order_ref = db.collection("payment_orders").document(order_id)
     order_doc = order_ref.get()
@@ -168,16 +169,30 @@ def activate_subscription(order_id, payment_id):
     if order_data.get("status") == "paid":
         return
 
-    plan = PLANS.get(order_data["plan_id"])
+    plan_id = order_data["plan_id"]
+    plan = PLANS.get(plan_id)
+
     if not plan:
         raise HTTPException(status_code=400, detail="Plan configuration missing")
+
+    if plan_id.startswith("fno_"):
+        module_key = "fno_index"
+    elif plan_id.startswith("swing_"):
+        module_key = "swing"
+    elif plan_id.startswith("investment_"):
+        module_key = "investment"
+    else:
+        raise HTTPException(status_code=400, detail="Unknown subscription plan")
 
     now = datetime.now(timezone.utc)
     user_ref = db.collection("users").document(order_data["uid"])
     user_doc = user_ref.get()
     existing = user_doc.to_dict() if user_doc.exists else {}
 
-    old_expiry = existing.get("subscription_expiry")
+    subscriptions = existing.get("subscriptions", {}) or {}
+    current = subscriptions.get(module_key, {}) or {}
+    old_expiry = current.get("expires_at")
+
     if old_expiry and old_expiry > now:
         start = old_expiry
     else:
@@ -185,10 +200,15 @@ def activate_subscription(order_id, payment_id):
 
     expiry = start + timedelta(days=int(plan["duration_days"]))
 
+    subscriptions[module_key] = {
+        "status": "active",
+        "plan_id": plan_id,
+        "expires_at": expiry,
+        "last_payment_id": payment_id
+    }
+
     user_ref.set({
-        "subscription_status": "active",
-        "subscription_plan": order_data["plan_id"],
-        "subscription_expiry": expiry,
+        "subscriptions": subscriptions,
         "last_payment_id": payment_id
     }, merge=True)
 
@@ -197,6 +217,7 @@ def activate_subscription(order_id, payment_id):
         "payment_id": payment_id,
         "paid_at": firestore.SERVER_TIMESTAMP
     })
+
 
 
 @app.post("/verify-payment")
