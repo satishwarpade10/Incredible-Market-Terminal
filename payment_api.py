@@ -282,6 +282,38 @@ async def razorpay_webhook(request: Request):
     return {"received": True}
 
 
+# ---------- Subscriber status ----------
+
+@app.get("/subscription-status")
+def subscription_status(authorization: str = Header(None)):
+    user = verify_user(authorization)
+
+    user_doc = db.collection("users").document(user["uid"]).get()
+
+    if not user_doc.exists:
+        return {
+            "active": False,
+            "plan_id": None,
+            "expires_at": None
+        }
+
+    user_data = user_doc.to_dict()
+    expiry = user_data.get("subscription_expiry")
+
+    active = (
+        user_data.get("subscription_status") == "active"
+        and expiry is not None
+        and expiry > datetime.now(timezone.utc)
+    )
+
+    return {
+        "active": active,
+        "plan_id": user_data.get("subscription_plan") if active else None,
+        "expires_at": expiry.isoformat() if active else None
+    }
+
+
+
 # ---------- Admin submits daily stock list ----------
 
 @app.post("/submit-stock-list")
