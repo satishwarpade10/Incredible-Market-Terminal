@@ -7,8 +7,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import requests
 import streamlit as st
-from firebase_login import 
-render_firebase_login
+from firebase_login import render_firebase_login
 import yfinance as yf
 from bs4 import BeautifulSoup
 from numpy.lib.stride_tricks import sliding_window_view
