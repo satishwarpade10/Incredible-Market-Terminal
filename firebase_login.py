@@ -1,7 +1,9 @@
 
 import streamlit as st
 
-# Incredible Market Terminal — Firebase Phone OTP Login
+# =========================================================
+# INCREDIBLE MARKET TERMINAL — FIREBASE PHONE OTP LOGIN
+# =========================================================
 
 FIREBASE_CONFIG = {
     "apiKey": "AIzaSyCsCyCnEaRJyALVlCX3zk3l0zuSRboAI1Q",
@@ -15,250 +17,343 @@ FIREBASE_CONFIG = {
 
 HTML = """
 <div class="imt-login">
-  <h2>Incredible Market Terminal</h2>
-  <p class="subtitle">Sign in securely with your mobile number</p>
+    <h2>Incredible Market Terminal</h2>
+    <p class="subtitle">Sign in securely with your mobile number</p>
 
-  <label for="imt-phone">Mobile number</label>
-  <div class="phone-row">
-    <span class="country-code">+91</span>
-    <input id="imt-phone" type="tel" inputmode="numeric"
-           maxlength="10" placeholder="10-digit mobile number"
-           autocomplete="tel-national">
-  </div>
+    <label for="imt-phone">Mobile number</label>
 
-  <button id="imt-send" type="button">Send OTP</button>
+    <div class="phone-row">
+        <span class="country-code">+91</span>
+        <input
+            id="imt-phone"
+            type="tel"
+            inputmode="numeric"
+            maxlength="10"
+            placeholder="10-digit mobile number"
+            autocomplete="tel-national"
+        >
+    </div>
 
-  <div id="imt-otp-area" hidden>
-    <label for="imt-otp">Enter OTP</label>
-    <input id="imt-otp" type="text" inputmode="numeric"
-           maxlength="6" placeholder="6-digit OTP"
-           autocomplete="one-time-code">
-    <button id="imt-verify" type="button">Verify OTP</button>
-  </div>
+    <button id="imt-send" type="button">Send OTP</button>
 
-  <div id="imt-recaptcha"></div>
-  <p id="imt-message" role="status"></p>
+    <div id="imt-otp-area" hidden>
+        <label for="imt-otp">Enter OTP</label>
+        <input
+            id="imt-otp"
+            type="text"
+            inputmode="numeric"
+            maxlength="6"
+            placeholder="6-digit OTP"
+            autocomplete="one-time-code"
+        >
+        <button id="imt-verify" type="button">Verify OTP</button>
+    </div>
+
+    <div id="imt-recaptcha"></div>
+    <p id="imt-message" role="status"></p>
 </div>
 """
 
 CSS = """
 .imt-login {
-  font-family: var(--st-font);
-  color: var(--st-text-color);
-  max-width: 480px;
-  margin: 0 auto;
+    font-family: var(--st-font);
+    color: var(--st-text-color);
+    max-width: 480px;
+    margin: 0 auto;
 }
+
 .imt-login h2 {
-  font-size: 24px;
-  margin-bottom: 4px;
+    font-size: 24px;
+    margin-bottom: 4px;
 }
+
 .imt-login .subtitle {
-  color: var(--st-text-color);
-  opacity: .75;
-  margin-top: 0;
-  margin-bottom: 22px;
+    opacity: .75;
+    margin-top: 0;
+    margin-bottom: 22px;
 }
+
 .imt-login label {
-  display: block;
-  font-weight: 600;
-  margin: 14px 0 7px;
+    display: block;
+    font-weight: 600;
+    margin: 14px 0 7px;
 }
+
 .imt-login .phone-row {
-  display: flex;
-  gap: 8px;
+    display: flex;
+    gap: 8px;
 }
+
 .imt-login .country-code {
-  padding: 12px;
-  border: 1px solid var(--st-border-color);
-  border-radius: 8px;
+    padding: 12px;
+    border: 1px solid var(--st-border-color);
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
 }
+
 .imt-login input {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 12px;
-  border: 1px solid var(--st-border-color);
-  border-radius: 8px;
-  background: var(--st-background-color);
-  color: var(--st-text-color);
-  font-size: 16px;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--st-border-color);
+    border-radius: 8px;
+    background: var(--st-background-color);
+    color: var(--st-text-color);
+    font-size: 16px;
 }
+
 .imt-login button {
-  width: 100%;
-  margin-top: 14px;
-  padding: 12px;
-  border: 0;
-  border-radius: 8px;
-  background: var(--st-primary-color);
-  color: white;
-  font-size: 16px;
-  font-weight: 600;
-  cursor: pointer;
+    width: 100%;
+    margin-top: 14px;
+    padding: 12px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--st-primary-color);
+    color: white;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
 }
+
 .imt-login button:disabled {
-  opacity: .55;
-  cursor: not-allowed;
+    opacity: .55;
+    cursor: not-allowed;
 }
+
 .imt-login #imt-message {
-  margin-top: 14px;
-  font-size: 14px;
-  white-space: pre-wrap;
+    margin-top: 14px;
+    font-size: 14px;
+    white-space: pre-wrap;
 }
+
 .imt-login #imt-recaptcha {
-  margin-top: 14px;
+    margin-top: 10px;
 }
 """
 
-JS = """
+JS = r"""
 export default function(component) {
-  const { parentElement, data, setStateValue } = component;
+    const { parentElement, data, setStateValue } = component;
 
-  const phoneInput = parentElement.querySelector("#imt-phone");
-  const otpInput = parentElement.querySelector("#imt-otp");
-  const sendButton = parentElement.querySelector("#imt-send");
-  const verifyButton = parentElement.querySelector("#imt-verify");
-  const otpArea = parentElement.querySelector("#imt-otp-area");
-  const message = parentElement.querySelector("#imt-message");
+    const phoneInput = parentElement.querySelector("#imt-phone");
+    const otpInput = parentElement.querySelector("#imt-otp");
+    const sendButton = parentElement.querySelector("#imt-send");
+    const verifyButton = parentElement.querySelector("#imt-verify");
+    const otpArea = parentElement.querySelector("#imt-otp-area");
+    const message = parentElement.querySelector("#imt-message");
 
-  let confirmationResult = null;
-  let recaptchaVerifier = null;
-  let auth = null;
-  let firebaseModules = null;
-  let sending = false;
+    // Keep Firebase and reCAPTCHA state outside the component DOM.
+    // This prevents Streamlit reruns from removing the verifier.
+    const STORE_KEY = "__imt_firebase_phone_auth_v2";
 
-  function showMessage(text, isError = false) {
-    message.textContent = text;
-    message.style.color = isError ? "#dc5555" : "var(--st-text-color)";
-  }
-
-  async function initializeFirebase() {
-    if (auth && recaptchaVerifier) return;
-
-    const appModule = await import(
-      "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js"
-    );
-    const authModule = await import(
-      "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js"
-    );
-
-    firebaseModules = authModule;
-
-    const config = data.firebaseConfig;
-    const existingApps = appModule.getApps();
-    const app = existingApps.length
-      ? appModule.getApp()
-      : appModule.initializeApp(config);
-
-    auth = authModule.getAuth(app);
-    auth.languageCode = "en";
-
-    recaptchaVerifier = new authModule.RecaptchaVerifier(
-      auth,
-      parentElement.querySelector("#imt-recaptcha"),
-      { size: "normal" }
-    );
-
-    await recaptchaVerifier.render();
-  }
-
-  sendButton.addEventListener("click", async () => {
-    if (sending) return;
-
-    const phone = phoneInput.value.replace(/\\D/g, "");
-
-    if (!/^[6-9]\\d{9}$/.test(phone)) {
-      showMessage("Enter a valid 10-digit Indian mobile number.", true);
-      return;
+    if (!window[STORE_KEY]) {
+        window[STORE_KEY] = {
+            auth: null,
+            modules: null,
+            verifier: null,
+            confirmation: null,
+            container: null,
+            initializing: null,
+            sending: false
+        };
     }
 
-    sending = true;
-    sendButton.disabled = true;
-    showMessage("Preparing secure verification...");
+    const state = window[STORE_KEY];
 
-    try {
-      await initializeFirebase();
+    function showMessage(text, isError = false) {
+        message.textContent = text;
+        message.style.color = isError
+            ? "#dc5555"
+            : "var(--st-text-color)";
+    }
 
-      confirmationResult =
-        await firebaseModules.signInWithPhoneNumber(
-          auth,
-          "+91" + phone,
-          recaptchaVerifier
-        );
+    async function initializeFirebase() {
+        if (state.auth && state.verifier) {
+            return;
+        }
 
-      otpArea.hidden = false;
-      phoneInput.disabled = true;
-      sendButton.textContent = "OTP sent";
-      showMessage("OTP sent. Please check your mobile phone.");
-      otpInput.focus();
+        if (state.initializing) {
+            await state.initializing;
+            return;
+        }
 
-    } catch (error) {
-      console.error("Firebase OTP error:", error);
-      showMessage(
-        error?.message || "Unable to send OTP. Please try again.",
-        true
-      );
+        state.initializing = (async () => {
+            const appModule = await import(
+                "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js"
+            );
 
-      if (recaptchaVerifier) {
+            const authModule = await import(
+                "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js"
+            );
+
+            const apps = appModule.getApps();
+
+            const app = apps.length
+                ? appModule.getApp()
+                : appModule.initializeApp(data.firebaseConfig);
+
+            state.auth = authModule.getAuth(app);
+            state.auth.languageCode = "en";
+            state.modules = authModule;
+
+            // Create a persistent reCAPTCHA container on the page.
+            if (!state.container || !state.container.isConnected) {
+                state.container = document.createElement("div");
+                state.container.id = "imt-persistent-recaptcha";
+                state.container.style.position = "fixed";
+                state.container.style.bottom = "0";
+                state.container.style.left = "0";
+                state.container.style.zIndex = "9999";
+                document.body.appendChild(state.container);
+            }
+
+            if (!state.verifier) {
+                state.verifier = new authModule.RecaptchaVerifier(
+                    state.auth,
+                    state.container,
+                    {
+                        size: "invisible"
+                    }
+                );
+
+                await state.verifier.render();
+            }
+        })();
+
         try {
-          await recaptchaVerifier.clear();
-        } catch (_) {}
-        recaptchaVerifier = null;
-      }
-
-      phoneInput.disabled = false;
-      sendButton.textContent = "Send OTP";
-    } finally {
-      sending = false;
-      sendButton.disabled = false;
-    }
-  });
-
-  verifyButton.addEventListener("click", async () => {
-    const code = otpInput.value.trim();
-
-    if (!confirmationResult) {
-      showMessage("Please request an OTP first.", true);
-      return;
+            await state.initializing;
+        } finally {
+            state.initializing = null;
+        }
     }
 
-    if (!/^\\d{6}$/.test(code)) {
-      showMessage("Enter the 6-digit OTP.", true);
-      return;
-    }
+    sendButton.addEventListener("click", async () => {
+        if (state.sending) return;
 
-    verifyButton.disabled = true;
-    showMessage("Verifying OTP...");
+        const phone = phoneInput.value.replace(/\D/g, "");
 
-    try {
-      const credential = await confirmationResult.confirm(code);
-      const idToken = await credential.user.getIdToken(true);
+        if (!/^[6-9]\d{9}$/.test(phone)) {
+            showMessage(
+                "Enter a valid 10-digit Indian mobile number.",
+                true
+            );
+            return;
+        }
 
-      // Return the token to Python. Never display it in the UI.
-      setStateValue("auth", {
-        idToken: idToken,
-        uid: credential.user.uid,
-        phoneNumber: credential.user.phoneNumber
-      });
+        state.sending = true;
+        sendButton.disabled = true;
+        showMessage("Preparing secure verification...");
 
-      showMessage("Mobile number verified successfully.");
+        try {
+            await initializeFirebase();
 
-    } catch (error) {
-      console.error("OTP verification error:", error);
-      showMessage(
-        error?.message || "Incorrect or expired OTP. Please try again.",
-        true
-      );
-    } finally {
-      verifyButton.disabled = false;
-    }
-  });
+            state.confirmation =
+                await state.modules.signInWithPhoneNumber(
+                    state.auth,
+                    "+91" + phone,
+                    state.verifier
+                );
 
-  return () => {
-    if (recaptchaVerifier) {
-      recaptchaVerifier.clear().catch(() => {});
-    }
-  };
+            otpArea.hidden = false;
+            phoneInput.disabled = true;
+            sendButton.textContent = "OTP sent";
+
+            showMessage(
+                "OTP sent successfully. Please check your mobile phone."
+            );
+
+            otpInput.focus();
+
+        } catch (error) {
+            console.error("Firebase OTP error:", error);
+
+            showMessage(
+                error?.message || "Unable to send OTP. Please try again.",
+                true
+            );
+
+            // Reset verifier safely for a fresh attempt.
+            if (state.verifier) {
+                try {
+                    await state.verifier.clear();
+                } catch (clearError) {
+                    console.warn(
+                        "reCAPTCHA cleanup warning:",
+                        clearError
+                    );
+                }
+            }
+
+            state.verifier = null;
+            state.confirmation = null;
+
+            if (state.container) {
+                state.container.innerHTML = "";
+            }
+
+            phoneInput.disabled = false;
+            sendButton.textContent = "Send OTP";
+
+        } finally {
+            state.sending = false;
+            sendButton.disabled = false;
+        }
+    });
+
+    verifyButton.addEventListener("click", async () => {
+        const code = otpInput.value.trim();
+
+        if (!state.confirmation) {
+            showMessage("Please request an OTP first.", true);
+            return;
+        }
+
+        if (!/^\d{6}$/.test(code)) {
+            showMessage("Enter the 6-digit OTP.", true);
+            return;
+        }
+
+        verifyButton.disabled = true;
+        showMessage("Verifying OTP...");
+
+        try {
+            const credential = await state.confirmation.confirm(code);
+
+            const idToken = await credential.user.getIdToken(true);
+
+            // Pass the verified Firebase token to Streamlit.
+            setStateValue("auth", {
+                idToken: idToken,
+                uid: credential.user.uid,
+                phoneNumber: credential.user.phoneNumber
+            });
+
+            showMessage("Mobile number verified successfully.");
+
+        } catch (error) {
+            console.error("OTP verification error:", error);
+
+            showMessage(
+                error?.message ||
+                "Incorrect or expired OTP. Please try again.",
+                true
+            );
+
+        } finally {
+            verifyButton.disabled = false;
+        }
+    });
+
+    // Intentionally do not clear the Firebase verifier here.
+    // Streamlit reruns must not destroy the reCAPTCHA container.
 }
 """
+
+# =========================================================
+# STREAMLIT COMPONENT
+# =========================================================
 
 login_component = st.components.v2.component(
     name="imt_firebase_phone_login",
@@ -267,19 +362,23 @@ login_component = st.components.v2.component(
     js=JS,
 )
 
+
 def render_firebase_login():
     result = login_component(
         data={"firebaseConfig": FIREBASE_CONFIG},
         default={"auth": None},
-        on_auth_change=lambda: None,
         key="imt_firebase_phone_login",
         width="stretch",
         height=440,
     )
 
     if result.auth:
-        st.session_state["imt_firebase_auth"] = result.auth
+        auth_data = result.auth
+
+        st.session_state["imt_firebase_auth"] = auth_data
+
         st.success("Mobile number verified successfully.")
-        return result.auth
+
+        return auth_data
 
     return None
