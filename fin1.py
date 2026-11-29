@@ -18,6 +18,7 @@ import requests
 import streamlit as st
 import yfinance as yf
 import streamlit.components.v1 as components
+PAYMENT_API_BASE_URL = "https://imt-payment-api.onrender.com"
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN = time(9, 15)
 MARKET_CLOSE = time(15, 30)
