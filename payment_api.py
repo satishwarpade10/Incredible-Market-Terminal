@@ -305,6 +305,7 @@ async def razorpay_webhook(request: Request):
 
 # ---------- Subscriber status ----------
 
+
 @app.get("/subscription-status")
 def subscription_status(authorization: str = Header(None)):
     user = verify_user(authorization)
@@ -314,24 +315,36 @@ def subscription_status(authorization: str = Header(None)):
     if not user_doc.exists:
         return {
             "active": False,
-            "plan_id": None,
-            "expires_at": None
+            "subscriptions": {}
         }
 
     user_data = user_doc.to_dict()
-    expiry = user_data.get("subscription_expiry")
+    subscriptions = user_data.get("subscriptions", {}) or {}
+    now = datetime.now(timezone.utc)
 
-    active = (
-        user_data.get("subscription_status") == "active"
-        and expiry is not None
-        and expiry > datetime.now(timezone.utc)
-    )
+    result = {}
+
+    for module_key in ["fno_index", "swing", "investment"]:
+        subscription = subscriptions.get(module_key, {}) or {}
+        expiry = subscription.get("expires_at")
+
+        active = (
+            subscription.get("status") == "active"
+            and expiry is not None
+            and expiry > now
+        )
+
+        result[module_key] = {
+            "active": active,
+            "plan_id": subscription.get("plan_id") if active else None,
+            "expires_at": expiry.isoformat() if active else None
+        }
 
     return {
-        "active": active,
-        "plan_id": user_data.get("subscription_plan") if active else None,
-        "expires_at": expiry.isoformat() if active else None
+        "active": any(item["active"] for item in result.values()),
+        "subscriptions": result
     }
+
 
 
 
