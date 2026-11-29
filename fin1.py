@@ -886,18 +886,21 @@ def render_latest_financial_news_tab(watchlist_tickers: Optional[List[str]] = No
         st.markdown("<hr style='margin:0.45rem 0;border:none;border-top:1px solid #e2e8f0;'>", unsafe_allow_html=True)
 
 
+
 def render_daily_scanner_tab() -> None:
     now_ist = datetime.now(IST)
 
     if "daily_scan_results" not in st.session_state:
         st.session_state["daily_scan_results"] = {}
-    if "daily_active_tf" not in st.session_state:
-        st.session_state["daily_active_tf"] = "1d"
 
     st.markdown("### Daily Multi-Timeframe Scanner")
-    st.caption(f"IST Clock: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')} • Run any timeframe independently below")
+    st.caption(
+        f"IST Clock: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')} "
+        "• Select one timeframe to run the scanner"
+    )
 
     c1, c2, c3 = st.columns([2, 1.3, 1.3])
+
     with c1:
         max_tickers = st.slider(
             "Tickers to scan (lower = faster)",
@@ -907,97 +910,179 @@ def render_daily_scanner_tab() -> None:
             step=10,
             key="daily_max_tickers",
         )
+
     with c2:
-        latest_only = st.checkbox("Latest bar / live intraday only", value=True, key="daily_latest_only")
+        latest_only = st.checkbox(
+            "Latest bar / live intraday only",
+            value=True,
+            key="daily_latest_only",
+        )
+
     with c3:
-        include_fallback = st.checkbox("Fallback when market closed", value=True, key="daily_fallback")
+        include_fallback = st.checkbox(
+            "Fallback when market closed",
+            value=True,
+            key="daily_fallback",
+        )
 
     selected_tickers = tuple(DEFAULT_FNO_TICKERS[:max_tickers])
 
-    st.markdown("**Select a Scanner Timeframe to Run:**")
-    btn_cols = st.columns(5)
-    for idx, (tf_code, _, btn_label) in enumerate(TIMEFRAME_SPECS):
-        with btn_cols[idx]:
-            if st.button(btn_label, key=f"btn_scan_{tf_code}", type=("primary" if tf_code == "1d" else "secondary")):
-                with st.spinner(f"Running {tf_code} scanner across {len(selected_tickers)} F&O stocks..."):
-                    tf_df = _cached_single_tf_scan(tf_code, selected_tickers, latest_only, include_fallback)
-                st.session_state["daily_scan_results"][tf_code] = tf_df
-                st.session_state["daily_active_tf"] = tf_code
+    # ONE TIMEFRAME SELECTOR
+    timeframe_labels = {
+        "Monthly": "1mo",
+        "Weekly": "1w",
+        "Daily": "1d",
+        "30 Minutes": "30m",
+        "5 Minutes": "5m",
+    }
 
-    results_map: Dict[str, pd.DataFrame] = st.session_state["daily_scan_results"]
-    available_tfs = [tf for tf, _, _ in TIMEFRAME_SPECS if tf in results_map]
-
-    if not available_tfs:
-        st.info("Click **Run Monthly Scanner**, **Run Weekly Scanner**, **Run Day Scanner**, **Run 30min Scanner**, or **Run 5min Scanner** above to generate signals.")
-        return
-
-    default_tf = st.session_state["daily_active_tf"] if st.session_state["daily_active_tf"] in available_tfs else available_tfs[-1]
-    view_tf = st.selectbox(
-        "View scanned timeframe results",
-        options=available_tfs,
-        index=available_tfs.index(default_tf),
-        key="daily_view_tf_select",
+    selected_label = st.selectbox(
+        "Select Scanner Timeframe",
+        options=list(timeframe_labels.keys()),
+        index=2,
+        key="daily_timeframe_selector",
     )
-    st.session_state["daily_active_tf"] = view_tf
 
-    df_view = results_map[view_tf]
+    selected_tf = timeframe_labels[selected_label]
 
+    st.caption(f"Selected scanner: {selected_label}")
+
+    # Automatically scan when timeframe or scanner settings change
+    scan_signature = (
+        selected_tf,
+        selected_tickers,
+        latest_only,
+        include_fallback,
+    )
+
+    previous_signature = st.session_state.get(
+        "daily_scan_signature"
+    )
+
+    if previous_signature != scan_signature:
+
+        try:
+            with st.spinner(
+                f"Scanning {len(selected_tickers)} F&O stocks "
+                f"on {selected_label} timeframe..."
+            ):
+                tf_df = _cached_single_tf_scan(
+                    selected_tf,
+                    selected_tickers,
+                    latest_only,
+                    include_fallback,
+                )
+
+            st.session_state["daily_scan_results"][selected_tf] = tf_df
+            st.session_state["daily_scan_signature"] = scan_signature
+
+            st.success(
+                f"{selected_label} scanner completed successfully."
+            )
+
+        except Exception as error:
+            st.error(f"Scanner failed: {error}")
+            return
+
+    results_map = st.session_state["daily_scan_results"]
+
+    df_view = results_map.get(
+        selected_tf,
+        pd.DataFrame(columns=SIGNAL_COLUMNS),
+    )
+
+    # RESULTS FROM THE SAME SELECTED TIMEFRAME
     total_sigs = len(df_view)
-    breakout_cnt = int((df_view["StructPos"] == "BreakoutAboveConsol").sum()) if total_sigs else 0
-    avg_risk = float(df_view["RiskPct"].mean()) if total_sigs else 0.0
-    unique_stocks = int(df_view["Ticker"].nunique()) if total_sigs else 0
+
+    breakout_cnt = (
+        int((df_view["StructPos"] == "BreakoutAboveConsol").sum())
+        if total_sigs else 0
+    )
+
+    avg_risk = (
+        float(df_view["RiskPct"].mean())
+        if total_sigs else 0.0
+    )
+
+    unique_stocks = (
+        int(df_view["Ticker"].nunique())
+        if total_sigs else 0
+    )
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Shortlisted Signals", f"{total_sigs}")
-    k2.metric("Unique Stocks", f"{unique_stocks}")
-    k3.metric("Breakout Above Consol", f"{breakout_cnt}")
+
+    k1.metric("Shortlisted Signals", total_sigs)
+    k2.metric("Unique Stocks", unique_stocks)
+    k3.metric("Breakout Above Consol", breakout_cnt)
     k4.metric("Avg Risk %", f"{avg_risk:.2f}%")
 
     if df_view.empty:
-        st.warning(f"No matching signals found on the **{view_tf}** timeframe for the selected tickers.")
+        st.warning(
+            f"No matching signals found on {selected_label} timeframe."
+        )
         return
 
-    st.dataframe(df_view, use_container_width=True, hide_index=True)
+    st.subheader(f"{selected_label} Scanner Results")
 
-    st.download_button(
-        f"Download {view_tf} Daily Signals CSV",
-        df_view.to_csv(index=False).encode("utf-8"),
-        file_name=f"daily_scanner_{view_tf}_signals.csv",
-        mime="text/csv",
-        key=f"daily_download_{view_tf}",
+    st.dataframe(
+        df_view,
+        use_container_width=True,
+        hide_index=True,
     )
 
+    st.download_button(
+        f"Download {selected_label} Signals CSV",
+        df_view.to_csv(index=False).encode("utf-8"),
+        file_name=f"daily_scanner_{selected_tf}_signals.csv",
+        mime="text/csv",
+        key=f"daily_download_{selected_tf}",
+    )
+
+    # REAL-TIME STOCK CHART
     st.markdown("---")
     st.markdown("#### Real-Time Shortlisted Stock Chart")
+
     shortlisted_options = [
         f"{r['Ticker']} — {r['Pattern']} (Close ₹{r['Close']})"
         for _, r in df_view.iterrows()
     ]
+
     picked_idx = st.selectbox(
-        "Click / select a shortlisted screener stock to view its real-time chart",
+        "Select shortlisted stock",
         options=list(range(len(shortlisted_options))),
         format_func=lambda i: shortlisted_options[i],
-        key=f"rt_chart_pick_{view_tf}",
+        key=f"rt_chart_pick_{selected_tf}",
     )
+
     picked_row = df_view.iloc[picked_idx]
 
-    rt_interval_default = "5m" if view_tf in {"5m", "30m"} else "15m"
-    rt_period_default = "5d" if view_tf in {"5m", "30m"} else "1mo"
+    rt_interval_default = (
+        "5m" if selected_tf in {"5m", "30m"} else "15m"
+    )
+
+    rt_period_default = (
+        "5d" if selected_tf in {"5m", "30m"} else "1mo"
+    )
+
+    chart_intervals = ["1m", "5m", "15m", "30m", "1h", "1d"]
+    chart_periods = ["1d", "5d", "1mo", "3mo", "6mo", "1y"]
 
     c_int, c_per = st.columns(2)
+
     with c_int:
         rt_interval = st.selectbox(
             "Real-time chart interval",
-            options=["1m", "5m", "15m", "30m", "1h", "1d"],
-            index=["1m", "5m", "15m", "30m", "1h", "1d"].index(rt_interval_default),
-            key=f"rt_interval_{view_tf}",
+            options=chart_intervals,
+            index=chart_intervals.index(rt_interval_default),
+            key=f"rt_interval_{selected_tf}",
         )
+
     with c_per:
         rt_period = st.selectbox(
             "Real-time lookback window",
-            options=["1d", "5d", "1mo", "3mo", "6mo", "1y"],
-            index=["1d", "5d", "1mo", "3mo", "6mo", "1y"].index(rt_period_default),
-            key=f"rt_period_{view_tf}",
+            options=chart_periods,
+            index=chart_periods.index(rt_period_default),
+            key=f"rt_period_{selected_tf}",
         )
 
     render_realtime_stock_chart(
@@ -1008,6 +1093,7 @@ def render_daily_scanner_tab() -> None:
         target_1r=picked_row.get("Target1R"),
         target_2r=picked_row.get("Target2R"),
     )
+
 
 
 # =========================================================
