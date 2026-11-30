@@ -388,6 +388,19 @@ st.markdown(
             min-width: 0 !important;
         }
     }
+    /* Hide selected Streamlit interface branding */
+    #MainMenu {
+        visibility: hidden !important;
+    }
+    footer {
+        visibility: hidden !important;
+    }
+    [data-testid="stStatusWidget"] {
+        display: none !important;
+    }
+    [data-testid="stDecoration"] {
+        display: none !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
