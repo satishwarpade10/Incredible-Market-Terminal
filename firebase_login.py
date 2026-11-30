@@ -96,7 +96,8 @@ export default function(component) {
     app: null, auth: null, authModule: null, verifier: null,
     confirmation: null, initializing: null, observerStarted: false,
     emailBusy: false, mobileBusy: false, emailSent: false,
-    lastUid: null, componentInstance: null
+    lastUid: null, componentInstance: null, logoutPending: false,
+    verifierHost: null, verifierNode: null
   };
   const state = window[STORE_KEY];
 
@@ -164,8 +165,13 @@ export default function(component) {
             }
           } else {
             state.lastUid = null;
-            setStateValue("auth", {signedOut: true});
             showLogin();
+            // Avoid an initial Streamlit state update that can remount this
+            // component while Firebase is rendering reCAPTCHA.
+            if (state.logoutPending) {
+              state.logoutPending = false;
+              setStateValue("auth", {signedOut: true});
+            }
           }
         });
       }
@@ -235,36 +241,56 @@ export default function(component) {
   async function initPhoneRecaptcha() {
     await initFirebase();
 
-    // Streamlit may recreate the component DOM while this page-level state
-    // survives. Never reuse a verifier that may point to a removed element.
-    if (state.verifier) {
-      try { await state.verifier.clear(); } catch (error) {
-        console.warn("Clearing the previous reCAPTCHA verifier:", error);
-      }
-      state.verifier = null;
+    const host = $("#imt-recaptcha");
+    if (!host) {
+      throw new Error("Mobile verification area is unavailable. Refresh the page and try again.");
     }
 
-    const host = $("#imt-recaptcha");
-    if (!host) throw new Error("Mobile verification area is unavailable. Refresh the page and try again.");
+    // Reuse only a verifier attached to this component's current DOM.
+    if (
+      state.verifier &&
+      state.verifierHost === host &&
+      state.verifierNode &&
+      state.verifierNode.isConnected
+    ) {
+      return state.verifier;
+    }
+
+    if (state.verifier) {
+      try { await state.verifier.clear(); } catch (error) {
+        console.warn("Clearing stale reCAPTCHA verifier:", error);
+      }
+    }
+
+    state.verifier = null;
+    state.verifierHost = null;
+    state.verifierNode = null;
     host.replaceChildren();
 
     const node = document.createElement("div");
-    node.id = "imt-phone-recaptcha-widget-" + Date.now();
+    node.id = "imt-phone-recaptcha-widget";
     host.appendChild(node);
 
     const verifier = new state.authModule.RecaptchaVerifier(
       state.auth,
       node,
-      {size: "normal"}
+      { size: "normal" }
     );
+
     state.verifier = verifier;
+    state.verifierHost = host;
+    state.verifierNode = node;
 
     try {
       await verifier.render();
       return verifier;
     } catch (error) {
       try { await verifier.clear(); } catch (_) {}
-      if (state.verifier === verifier) state.verifier = null;
+      if (state.verifier === verifier) {
+        state.verifier = null;
+        state.verifierHost = null;
+        state.verifierNode = null;
+      }
       host.replaceChildren();
       throw error;
     }
@@ -287,7 +313,10 @@ export default function(component) {
       console.error("Firebase phone OTP error:", error);
       say(error.message || "Unable to send mobile OTP. Check Firebase Phone Authentication and billing settings.", true);
       try { if (state.verifier) await state.verifier.clear(); } catch (_) {}
-      state.verifier = null; state.confirmation = null;
+      state.verifier = null;
+      state.verifierHost = null;
+      state.verifierNode = null;
+      state.confirmation = null;
       $("#imt-recaptcha").innerHTML = "";
       $("#imt-phone").disabled = false;
     } finally { state.mobileBusy = false; setBusy(button, false); }
@@ -318,6 +347,7 @@ export default function(component) {
         state.verifier = null;
       }
       state.confirmation = null;
+      state.logoutPending = true;
       await state.authModule.signOut(state.auth);
       // onAuthStateChanged publishes the signed-out state to Streamlit.
       say("You have been signed out.");
