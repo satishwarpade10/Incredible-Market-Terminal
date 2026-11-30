@@ -1125,7 +1125,12 @@ def _render_subscription_gate(
     auth_data = st.session_state.get("imt_firebase_auth")
 
     if not auth_data:
-        st.warning("Please log in using your mobile OTP to access subscriptions.")
+        st.info(
+    "Subscriber access required. Please sign in or create an account "
+    "using Email & Password or Mobile OTP in the Subscriber Account "
+    "section above. After signing in, you can view subscription plans "
+    "and unlock this scanner."
+)
         return False
 
     if isinstance(auth_data, dict):
