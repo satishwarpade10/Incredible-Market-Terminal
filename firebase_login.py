@@ -388,6 +388,7 @@ login_component = st.components.v2.component(
     html=HTML,
     css=CSS,
     js=JS,
+    isolate_styles=False,
 )
 
 
