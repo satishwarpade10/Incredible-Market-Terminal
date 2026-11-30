@@ -158,6 +158,9 @@ def _send_resend_email(to_email: str, otp: str):
         headers={
             "Authorization": f"Bearer {RESEND_API_KEY}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Resend rejects urllib's default User-Agent with HTTP 403 / code 1010.
+            "User-Agent": "Incredible-Market-Terminal/1.0",
         },
         method="POST",
     )
