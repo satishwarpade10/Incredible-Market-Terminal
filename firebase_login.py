@@ -331,8 +331,9 @@ def render_firebase_login():
             "firebaseConfig": FIREBASE_CONFIG,
             "apiBaseUrl": PAYMENT_API_URL,
         },
-        default={"auth": None},
-        key="imt_passwordless_otp_login",
+default={"auth": None},
+on_auth_change=lambda: None,
+key="imt_passwordless_otp_login",
         width="stretch",
         height=570,
     )
