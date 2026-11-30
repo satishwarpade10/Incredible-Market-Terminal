@@ -60,6 +60,10 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "https://incredible-market-terminal.onrender.com",
+        "https://incredmt.com",
+        "https://www.incredmt.com",
+
+        
         "http://localhost:8501",
         "http://127.0.0.1:8501",
     ],
