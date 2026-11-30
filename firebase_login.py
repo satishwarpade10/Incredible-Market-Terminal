@@ -234,14 +234,40 @@ export default function(component) {
 
   async function initPhoneRecaptcha() {
     await initFirebase();
-    if (state.verifier) return;
+
+    // Streamlit may recreate the component DOM while this page-level state
+    // survives. Never reuse a verifier that may point to a removed element.
+    if (state.verifier) {
+      try { await state.verifier.clear(); } catch (error) {
+        console.warn("Clearing the previous reCAPTCHA verifier:", error);
+      }
+      state.verifier = null;
+    }
+
     const host = $("#imt-recaptcha");
-    host.innerHTML = "";
+    if (!host) throw new Error("Mobile verification area is unavailable. Refresh the page and try again.");
+    host.replaceChildren();
+
     const node = document.createElement("div");
-    node.id = "imt-phone-recaptcha-widget";
+    node.id = "imt-phone-recaptcha-widget-" + Date.now();
     host.appendChild(node);
-    state.verifier = new state.authModule.RecaptchaVerifier(state.auth, node, {size:"normal"});
-    await state.verifier.render();
+
+    const verifier = new state.authModule.RecaptchaVerifier(
+      state.auth,
+      node,
+      {size: "normal"}
+    );
+    state.verifier = verifier;
+
+    try {
+      await verifier.render();
+      return verifier;
+    } catch (error) {
+      try { await verifier.clear(); } catch (_) {}
+      if (state.verifier === verifier) state.verifier = null;
+      host.replaceChildren();
+      throw error;
+    }
   }
 
   async function sendMobileOTP() {
@@ -251,8 +277,8 @@ export default function(component) {
     const button = $("#imt-mobile-send");
     state.mobileBusy = true; setBusy(button, true, "Sending OTP..."); say("Preparing mobile verification...");
     try {
-      await initPhoneRecaptcha();
-      state.confirmation = await state.authModule.signInWithPhoneNumber(state.auth, "+91" + phone, state.verifier);
+      const verifier = await initPhoneRecaptcha();
+      state.confirmation = await state.authModule.signInWithPhoneNumber(state.auth, "+91" + phone, verifier);
       $("#imt-mobile-otp-wrap").hidden = false;
       $("#imt-phone").disabled = true;
       say("Mobile OTP sent. Enter the code received by SMS.");
