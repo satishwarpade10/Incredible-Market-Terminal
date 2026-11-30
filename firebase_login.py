@@ -383,3 +383,165 @@ def render_firebase_login():
         return auth_data
 
     return None
+
+# =========================================================
+# ADD EMAIL + PASSWORD LOGIN
+# Existing Mobile OTP login remains unchanged.
+# =========================================================
+
+EMAIL_HTML = """
+<div class="imt-login">
+    <h2>Email ID + Password Login</h2>
+    <label>Email address</label>
+    <input id="imt-email" type="email" placeholder="Enter email">
+    <label>Password</label>
+    <input id="imt-password" type="password" placeholder="Minimum 6 characters">
+    <button id="imt-signin">Sign In</button>
+    <button id="imt-signup">Create Account</button>
+    <button id="imt-reset">Forgot Password?</button>
+    <p id="imt-email-message"></p>
+</div>
+"""
+
+EMAIL_JS = r"""
+export default function(component) {
+    const {parentElement, data, setStateValue} = component;
+    const email = parentElement.querySelector("#imt-email");
+    const password = parentElement.querySelector("#imt-password");
+    const message = parentElement.querySelector("#imt-email-message");
+
+    let auth, authModule, busy = false;
+
+    async function initialize() {
+        if (auth) return;
+        const appModule = await import(
+            "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js"
+        );
+        authModule = await import(
+            "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js"
+        );
+        const app = appModule.getApps().length
+            ? appModule.getApp()
+            : appModule.initializeApp(data.firebaseConfig);
+        auth = authModule.getAuth(app);
+    }
+
+    function show(text, error=false) {
+        message.textContent = text;
+        message.style.color = error ? "#dc5555" : "inherit";
+    }
+
+    async function login(mode) {
+        if (busy) return;
+        const e = email.value.trim();
+        const p = password.value;
+
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) {
+            show("Enter a valid email address.", true);
+            return;
+        }
+        if (p.length < 6) {
+            show("Password must have at least 6 characters.", true);
+            return;
+        }
+
+        busy = true;
+        show("Please wait...");
+        try {
+            await initialize();
+            const result = mode === "signup"
+                ? await authModule.createUserWithEmailAndPassword(auth,e,p)
+                : await authModule.signInWithEmailAndPassword(auth,e,p);
+
+            const user = result.user;
+            const idToken = await user.getIdToken(true);
+
+            setStateValue("auth", {
+                idToken: idToken,
+                uid: user.uid,
+                email: user.email
+            });
+
+            show(mode === "signup"
+                ? "Account created successfully."
+                : "Login successful.");
+        } catch (error) {
+            const messages = {
+                "auth/email-already-in-use": "Email already registered. Please sign in.",
+                "auth/invalid-credential": "Incorrect email or password.",
+                "auth/user-not-found": "Account not found. Create an account first.",
+                "auth/weak-password": "Use a stronger password.",
+                "auth/operation-not-allowed": "Enable Email/Password in Firebase settings."
+            };
+            show(messages[error.code] || error.message, true);
+        } finally {
+            busy = false;
+        }
+    }
+
+    parentElement.querySelector("#imt-signin")
+        .addEventListener("click", () => login("signin"));
+
+    parentElement.querySelector("#imt-signup")
+        .addEventListener("click", () => login("signup"));
+
+    parentElement.querySelector("#imt-reset")
+        .addEventListener("click", async () => {
+            const e = email.value.trim();
+            if (!e) {
+                show("Enter your email address first.", true);
+                return;
+            }
+            try {
+                await initialize();
+                await authModule.sendPasswordResetEmail(auth,e);
+                show("Password reset email sent. Check your inbox.");
+            } catch(error) {
+                show(error.message, true);
+            }
+        });
+}
+"""
+
+email_login_component = st.components.v2.component(
+    name="imt_firebase_email_login",
+    html=EMAIL_HTML,
+    css=CSS,
+    js=EMAIL_JS,
+)
+
+
+# Override the login renderer to show BOTH methods.
+def render_firebase_login():
+
+    st.markdown("### Mobile OTP Login")
+
+    phone_result = login_component(
+        data={"firebaseConfig": FIREBASE_CONFIG},
+        default={"auth": None},
+        on_auth_change=lambda: None,
+        key="imt_firebase_phone_login",
+        width="stretch",
+        height=440,
+    )
+
+    st.divider()
+    st.markdown("### Email ID + Password Login")
+
+    email_result = email_login_component(
+        data={"firebaseConfig": FIREBASE_CONFIG},
+        default={"auth": None},
+        on_auth_change=lambda: None,
+        key="imt_firebase_email_login",
+        width="stretch",
+        height=440,
+    )
+
+    auth_data = phone_result.auth or email_result.auth
+
+    if auth_data:
+        st.session_state["imt_firebase_auth"] = auth_data
+        st.success("Login successful.")
+        return auth_data
+
+    return None
