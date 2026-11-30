@@ -90,21 +90,34 @@ export default function(component) {
   const emailPanel = $("#imt-email-panel"), mobilePanel = $("#imt-mobile-panel");
   const loginView = $("#imt-login-view"), signedInView = $("#imt-signed-in-view");
   const message = $("#imt-message");
-  const STORE_KEY = "__imt_passwordless_auth_v2";
+  const STORE_KEY = "__imt_passwordless_auth_v3";
 
-  if (!window[STORE_KEY]) window[STORE_KEY] = {
-    app: null, auth: null, authModule: null, verifier: null,
-    confirmation: null, initializing: null, observerStarted: false,
-    emailBusy: false, mobileBusy: false, emailSent: false,
-    lastUid: null, componentInstance: null, logoutPending: false,
-    verifierHost: null, verifierNode: null
-  };
+  // Firebase app/auth persist across component rerenders. The CAPTCHA verifier does not.
+  if (!window[STORE_KEY]) {
+    window[STORE_KEY] = {
+      app: null,
+      auth: null,
+      authModule: null,
+      initializing: null,
+      authUnsubscribe: null,
+      emailBusy: false,
+      mobileBusy: false
+    };
+  }
   const state = window[STORE_KEY];
 
-  function say(text, error=false) {
+  // These belong only to this mounted component instance.
+  let verifier = null;
+  let confirmation = null;
+  let verifierNode = null;
+  let disposed = false;
+
+  function say(text, error = false) {
+    if (!message || !message.isConnected || disposed) return;
     message.textContent = text;
     message.style.color = error ? "#d04444" : "var(--st-text-color)";
   }
+
   function setBusy(button, busy, label) {
     if (!button) return;
     button.disabled = busy;
@@ -115,6 +128,7 @@ export default function(component) {
       button.textContent = button.dataset.oldText || button.textContent;
     }
   }
+
   function showMethod(method) {
     const email = method === "email";
     emailPanel.hidden = !email;
@@ -123,12 +137,17 @@ export default function(component) {
     mobileTab.classList.toggle("active", !email);
     say("");
   }
+
   function showSignedIn(user) {
+    if (disposed) return;
     loginView.hidden = true;
     signedInView.hidden = false;
-    $("#imt-identity").textContent = user.email || user.phoneNumber || "Verified subscriber";
+    $("#imt-identity").textContent =
+      user.email || user.phoneNumber || "Verified subscriber";
   }
+
   function showLogin() {
+    if (disposed) return;
     signedInView.hidden = true;
     loginView.hidden = false;
   }
@@ -136,56 +155,44 @@ export default function(component) {
   async function initFirebase() {
     if (state.auth) return;
     if (state.initializing) return state.initializing;
+
     state.initializing = (async () => {
-      const appMod = await import("https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js");
-      const authMod = await import("https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js");
-      state.app = appMod.getApps().length ? appMod.getApp() : appMod.initializeApp(data.firebaseConfig);
+      const appMod = await import(
+        "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js"
+      );
+      const authMod = await import(
+        "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js"
+      );
+
+      state.app = appMod.getApps().length
+        ? appMod.getApp()
+        : appMod.initializeApp(data.firebaseConfig);
       state.authModule = authMod;
       state.auth = authMod.getAuth(state.app);
       state.auth.languageCode = "en";
-      await authMod.setPersistence(state.auth, authMod.browserLocalPersistence);
-      if (!state.observerStarted) {
-        state.observerStarted = true;
-        authMod.onAuthStateChanged(state.auth, async (user) => {
-          if (user) {
-            state.lastUid = user.uid;
-            try {
-              const idToken = await user.getIdToken();
-              const authData = {
-                idToken, uid: user.uid, email: user.email || null,
-                phoneNumber: user.phoneNumber || null,
-                loginMethod: user.email ? "email" : "mobile"
-              };
-              setStateValue("auth", authData);
-              showSignedIn(user);
-              say("You are signed in.");
-            } catch (error) {
-              console.error("Unable to refresh Firebase login:", error);
-              say("Your login could not be refreshed. Please sign in again.", true);
-            }
-          } else {
-            state.lastUid = null;
-            showLogin();
-            // Avoid an initial Streamlit state update that can remount this
-            // component while Firebase is rendering reCAPTCHA.
-            if (state.logoutPending) {
-              state.logoutPending = false;
-              setStateValue("auth", {signedOut: true});
-            }
-          }
-        });
-      }
+      await authMod.setPersistence(
+        state.auth,
+        authMod.browserLocalPersistence
+      );
     })();
-    try { await state.initializing; } finally { state.initializing = null; }
+
+    try {
+      await state.initializing;
+    } finally {
+      state.initializing = null;
+    }
   }
 
   async function publishLogin(user, method) {
     const idToken = await user.getIdToken(true);
-    const authData = {
-      idToken, uid: user.uid, email: user.email || null,
-      phoneNumber: user.phoneNumber || null, loginMethod: method
-    };
-    setStateValue("auth", authData);
+    if (disposed) return;
+    setStateValue("auth", {
+      idToken,
+      uid: user.uid,
+      email: user.email || null,
+      phoneNumber: user.phoneNumber || null,
+      loginMethod: method
+    });
     showSignedIn(user);
     say("Login successful.");
   }
@@ -193,23 +200,35 @@ export default function(component) {
   async function sendEmailOTP() {
     if (state.emailBusy) return;
     const email = $("#imt-email").value.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return say("Enter a valid email address.", true);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return say("Enter a valid email address.", true);
+    }
+
     const button = $("#imt-email-send");
-    state.emailBusy = true; setBusy(button, true, "Sending OTP..."); say("Sending OTP to your email...");
+    state.emailBusy = true;
+    setBusy(button, true, "Sending OTP...");
+    say("Sending OTP to your email...");
+
     try {
       const response = await fetch(data.apiBaseUrl + "/auth/email/send-otp", {
-        method: "POST", headers: {"Content-Type":"application/json"},
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
         body: JSON.stringify({email})
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || "Unable to send OTP. Please try again.");
-      state.emailSent = true;
+      if (!response.ok) {
+        throw new Error(payload.detail || "Unable to send OTP. Please try again.");
+      }
       $("#imt-email-otp-wrap").hidden = false;
       $("#imt-email").disabled = true;
       say("OTP sent. Check your inbox and spam folder. It expires in 5 minutes.");
       $("#imt-email-otp").focus();
-    } catch (error) { say(error.message || "Email OTP request failed.", true); }
-    finally { state.emailBusy = false; setBusy(button, false); }
+    } catch (error) {
+      say(error.message || "Email OTP request failed.", true);
+    } finally {
+      state.emailBusy = false;
+      setBusy(button, false);
+    }
   }
 
   async function verifyEmailOTP() {
@@ -217,81 +236,93 @@ export default function(component) {
     const email = $("#imt-email").value.trim().toLowerCase();
     const otp = $("#imt-email-otp").value.trim();
     if (!/^\d{6}$/.test(otp)) return say("Enter the 6-digit email OTP.", true);
+
     const button = $("#imt-email-verify");
-    state.emailBusy = true; setBusy(button, true, "Verifying..."); say("Verifying email OTP...");
+    state.emailBusy = true;
+    setBusy(button, true, "Verifying...");
+    say("Verifying email OTP...");
+
     try {
       const response = await fetch(data.apiBaseUrl + "/auth/email/verify-otp", {
-        method: "POST", headers: {"Content-Type":"application/json"},
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
         body: JSON.stringify({email, otp})
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.detail || "OTP verification failed.");
-      if (!payload.custom_token) throw new Error("Secure login token was not returned by the server.");
+      if (!payload.custom_token) {
+        throw new Error("Secure login token was not returned by the server.");
+      }
+
       await initFirebase();
-      const credential = await state.authModule.signInWithCustomToken(state.auth, payload.custom_token);
+      const credential = await state.authModule.signInWithCustomToken(
+        state.auth,
+        payload.custom_token
+      );
       await publishLogin(credential.user, "email");
-    } catch (error) { say(error.message || "Email verification failed.", true); }
-    finally { state.emailBusy = false; setBusy(button, false); }
+    } catch (error) {
+      say(error.message || "Email verification failed.", true);
+    } finally {
+      state.emailBusy = false;
+      setBusy(button, false);
+    }
   }
 
-  async function resendEmailOTP() {
-    await sendEmailOTP();
+  async function clearPhoneVerifier() {
+    const oldVerifier = verifier;
+    verifier = null;
+    verifierNode = null;
+    if (oldVerifier) {
+      try {
+        await oldVerifier.clear();
+      } catch (error) {
+        console.warn("reCAPTCHA cleanup warning:", error);
+      }
+    }
   }
 
   async function initPhoneRecaptcha() {
     await initFirebase();
-
     const host = $("#imt-recaptcha");
-    if (!host) {
-      throw new Error("Mobile verification area is unavailable. Refresh the page and try again.");
+    if (!host || !host.isConnected || disposed) {
+      throw new Error("Mobile verification area is not ready. Refresh and try again.");
     }
 
-    // Reuse only a verifier attached to this component's current DOM.
+    // Reuse only if the verifier's original element is still in this component.
     if (
-      state.verifier &&
-      state.verifierHost === host &&
-      state.verifierNode &&
-      state.verifierNode.isConnected
+      verifier && verifierNode && verifierNode.isConnected &&
+      verifierNode.parentElement === host
     ) {
-      return state.verifier;
+      return verifier;
     }
 
-    if (state.verifier) {
-      try { await state.verifier.clear(); } catch (error) {
-        console.warn("Clearing stale reCAPTCHA verifier:", error);
-      }
+    await clearPhoneVerifier();
+    if (!host.isConnected || disposed) {
+      throw new Error("The login panel was refreshed. Please try again.");
     }
 
-    state.verifier = null;
-    state.verifierHost = null;
-    state.verifierNode = null;
     host.replaceChildren();
-
     const node = document.createElement("div");
     node.id = "imt-phone-recaptcha-widget";
     host.appendChild(node);
+    verifierNode = node;
 
-    const verifier = new state.authModule.RecaptchaVerifier(
+    const newVerifier = new state.authModule.RecaptchaVerifier(
       state.auth,
       node,
-      { size: "normal" }
+      {size: "normal"}
     );
-
-    state.verifier = verifier;
-    state.verifierHost = host;
-    state.verifierNode = node;
+    verifier = newVerifier;
 
     try {
-      await verifier.render();
-      return verifier;
-    } catch (error) {
-      try { await verifier.clear(); } catch (_) {}
-      if (state.verifier === verifier) {
-        state.verifier = null;
-        state.verifierHost = null;
-        state.verifierNode = null;
+      await newVerifier.render();
+      if (disposed || !node.isConnected || node.parentElement !== host) {
+        throw new Error("CAPTCHA was removed while loading. Refresh and try again.");
       }
-      host.replaceChildren();
+      return newVerifier;
+    } catch (error) {
+      await clearPhoneVerifier();
+      if (host.isConnected) host.replaceChildren();
       throw error;
     }
   }
@@ -299,42 +330,59 @@ export default function(component) {
   async function sendMobileOTP() {
     if (state.mobileBusy) return;
     const phone = $("#imt-phone").value.replace(/\D/g, "");
-    if (!/^[6-9]\d{9}$/.test(phone)) return say("Enter a valid 10-digit Indian mobile number.", true);
+    if (!/^[6-9]\d{9}$/.test(phone)) {
+      return say("Enter a valid 10-digit Indian mobile number.", true);
+    }
+
     const button = $("#imt-mobile-send");
-    state.mobileBusy = true; setBusy(button, true, "Sending OTP..."); say("Preparing mobile verification...");
+    state.mobileBusy = true;
+    setBusy(button, true, "Preparing CAPTCHA...");
+    say("Preparing mobile verification. Complete the CAPTCHA if requested.");
+
     try {
-      const verifier = await initPhoneRecaptcha();
-      state.confirmation = await state.authModule.signInWithPhoneNumber(state.auth, "+91" + phone, verifier);
+      const phoneVerifier = await initPhoneRecaptcha();
+      if (disposed) return;
+      setBusy(button, true, "Sending OTP...");
+      confirmation = await state.authModule.signInWithPhoneNumber(
+        state.auth,
+        "+91" + phone,
+        phoneVerifier
+      );
       $("#imt-mobile-otp-wrap").hidden = false;
       $("#imt-phone").disabled = true;
       say("Mobile OTP sent. Enter the code received by SMS.");
       $("#imt-mobile-otp").focus();
     } catch (error) {
       console.error("Firebase phone OTP error:", error);
-      say(error.message || "Unable to send mobile OTP. Check Firebase Phone Authentication and billing settings.", true);
-      try { if (state.verifier) await state.verifier.clear(); } catch (_) {}
-      state.verifier = null;
-      state.verifierHost = null;
-      state.verifierNode = null;
-      state.confirmation = null;
-      $("#imt-recaptcha").innerHTML = "";
+      say(error.message || "Unable to send mobile OTP. Check Firebase Phone Authentication settings.", true);
+      confirmation = null;
+      await clearPhoneVerifier();
+      const host = $("#imt-recaptcha");
+      if (host && host.isConnected) host.replaceChildren();
       $("#imt-phone").disabled = false;
-    } finally { state.mobileBusy = false; setBusy(button, false); }
+    } finally {
+      state.mobileBusy = false;
+      setBusy(button, false);
+    }
   }
 
   async function verifyMobileOTP() {
-    if (!state.confirmation) return say("Request a mobile OTP first.", true);
+    if (!confirmation) return say("Request a mobile OTP first.", true);
     const code = $("#imt-mobile-otp").value.trim();
     if (!/^\d{6}$/.test(code)) return say("Enter the 6-digit mobile OTP.", true);
+
     const button = $("#imt-mobile-verify");
-    setBusy(button, true, "Verifying..."); say("Verifying mobile OTP...");
+    setBusy(button, true, "Verifying...");
+    say("Verifying mobile OTP...");
     try {
-      const result = await state.confirmation.confirm(code);
+      const result = await confirmation.confirm(code);
       await publishLogin(result.user, "mobile");
     } catch (error) {
       console.error("Mobile OTP verification error:", error);
       say(error.message || "Incorrect or expired mobile OTP.", true);
-    } finally { setBusy(button, false); }
+    } finally {
+      setBusy(button, false);
+    }
   }
 
   async function logout() {
@@ -342,35 +390,85 @@ export default function(component) {
     setBusy(button, true, "Signing out...");
     try {
       await initFirebase();
-      if (state.verifier) {
-        try { await state.verifier.clear(); } catch (_) {}
-        state.verifier = null;
-      }
-      state.confirmation = null;
-      state.logoutPending = true;
+      confirmation = null;
+      await clearPhoneVerifier();
       await state.authModule.signOut(state.auth);
-      // onAuthStateChanged publishes the signed-out state to Streamlit.
+      setStateValue("auth", {signedOut: true});
+      showLogin();
       say("You have been signed out.");
     } catch (error) {
       console.error("Firebase logout error:", error);
       say(error.message || "Unable to sign out. Please try again.", true);
-    } finally { setBusy(button, false); }
+    } finally {
+      setBusy(button, false);
+    }
   }
 
   emailTab.addEventListener("click", () => showMethod("email"));
   mobileTab.addEventListener("click", () => showMethod("mobile"));
   $("#imt-email-send").addEventListener("click", sendEmailOTP);
   $("#imt-email-verify").addEventListener("click", verifyEmailOTP);
-  $("#imt-email-resend").addEventListener("click", resendEmailOTP);
+  $("#imt-email-resend").addEventListener("click", sendEmailOTP);
   $("#imt-mobile-send").addEventListener("click", sendMobileOTP);
   $("#imt-mobile-verify").addEventListener("click", verifyMobileOTP);
   $("#imt-logout").addEventListener("click", logout);
 
   showMethod("email");
-  initFirebase().catch((error) => {
+
+  // Replace any previous listener. Crucially, an initial signed-out event
+  // does NOT publish state to Streamlit and therefore cannot force a rerun.
+  initFirebase().then(() => {
+    if (disposed) return;
+    if (state.authUnsubscribe) state.authUnsubscribe();
+    state.authUnsubscribe = state.authModule.onAuthStateChanged(
+      state.auth,
+      async (user) => {
+        if (disposed) return;
+        if (user) {
+          try {
+            const idToken = await user.getIdToken();
+            if (disposed) return;
+            setStateValue("auth", {
+              idToken,
+              uid: user.uid,
+              email: user.email || null,
+              phoneNumber: user.phoneNumber || null,
+              loginMethod: user.email ? "email" : "mobile"
+            });
+            showSignedIn(user);
+            say("You are signed in.");
+          } catch (error) {
+            console.error("Unable to refresh Firebase login:", error);
+            say("Your login could not be refreshed. Please sign in again.", true);
+          }
+        } else {
+          showLogin();
+          // Do not call setStateValue for initial signed-out state.
+        }
+      }
+    );
+  }).catch((error) => {
     console.error("Firebase initialization failed:", error);
     say(error.message || "Unable to initialize secure login.", true);
   });
+
+  // Streamlit component cleanup hook, when available.
+  // If the component is removed, release its CAPTCHA resources.
+  if (typeof component.setCleanup === "function") {
+    component.setCleanup(() => {
+      disposed = true;
+      if (state.authUnsubscribe) {
+        state.authUnsubscribe();
+        state.authUnsubscribe = null;
+      }
+      const oldVerifier = verifier;
+      verifier = null;
+      verifierNode = null;
+      if (oldVerifier) {
+        try { oldVerifier.clear(); } catch (_) {}
+      }
+    });
+  }
 }
 """
 
