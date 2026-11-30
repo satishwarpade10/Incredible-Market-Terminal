@@ -34,7 +34,7 @@ HTML = """
       <div id="imt-email-otp-wrap" hidden>
         <label for="imt-email-otp">6-digit email OTP</label>
         <input id="imt-email-otp" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit OTP" autocomplete="one-time-code">
-        <button id="imt-email-verify" class="primary" type="button">Verify & Login</button>
+        <button id="imt-email-verify" class="primary" type="button">Verify &amp; Login</button>
         <button id="imt-email-resend" class="secondary" type="button">Resend OTP</button>
       </div>
     </section>
@@ -45,9 +45,9 @@ HTML = """
       <div id="imt-mobile-otp-wrap" hidden>
         <label for="imt-mobile-otp">6-digit mobile OTP</label>
         <input id="imt-mobile-otp" type="text" inputmode="numeric" maxlength="6" placeholder="Enter 6-digit OTP" autocomplete="one-time-code">
-        <button id="imt-mobile-verify" class="primary" type="button">Verify & Login</button>
+        <button id="imt-mobile-verify" class="primary" type="button">Verify &amp; Login</button>
       </div>
-      <div id="imt-recaptcha"></div>
+      <!-- Firebase invisible reCAPTCHA is anchored to the Send OTP button. -->
     </section>
   </div>
   <div id="imt-signed-in-view" hidden>
@@ -78,7 +78,6 @@ CSS = """
 .imt-auth #imt-message{margin-top:8px;font-size:12px;line-height:1.35;white-space:pre-wrap;min-height:16px}
 .imt-auth .identity{padding:10px;border:1px solid var(--st-border-color);border-radius:8px;background:var(--st-secondary-background-color);overflow-wrap:anywhere;font-size:13px;font-weight:600}
 .imt-auth .logout{margin-top:9px}
-.imt-auth #imt-recaptcha{margin-top:8px;transform-origin:top left}
 @media(max-width:480px){.imt-auth{max-width:100%}.imt-auth h2{font-size:18px}}
 """
 
@@ -90,51 +89,45 @@ export default function(component) {
   const emailPanel = $("#imt-email-panel"), mobilePanel = $("#imt-mobile-panel");
   const loginView = $("#imt-login-view"), signedInView = $("#imt-signed-in-view");
   const message = $("#imt-message");
-  const STORE_KEY = "__imt_passwordless_auth_v3";
 
-  // Firebase app/auth persist across component rerenders. The CAPTCHA verifier does not.
+  // Firebase app/auth are shared; verifier and confirmation are owned by
+  // this mounted component instance and are never cleared during verification.
+  const STORE_KEY = "__imt_firebase_auth_shared_v4";
   if (!window[STORE_KEY]) {
-    window[STORE_KEY] = {
-      app: null,
-      auth: null,
-      authModule: null,
-      initializing: null,
-      authUnsubscribe: null,
-      emailBusy: false,
-      mobileBusy: false
-    };
+    window[STORE_KEY] = { app: null, auth: null, authModule: null, initializing: null, authUnsubscribe: null };
   }
-  const state = window[STORE_KEY];
-
-  // These belong only to this mounted component instance.
+  const shared = window[STORE_KEY];
+  let disposed = false;
   let verifier = null;
   let confirmation = null;
-  let verifierNode = null;
-  let disposed = false;
+  let emailBusy = false;
+  let mobileBusy = false;
+  let authListener = null;
 
-  function say(text, error = false) {
-    if (!message || !message.isConnected || disposed) return;
+  function say(text, isError = false) {
+    if (disposed || !message || !message.isConnected) return;
     message.textContent = text;
-    message.style.color = error ? "#d04444" : "var(--st-text-color)";
+    message.style.color = isError ? "#d04444" : "var(--st-text-color)";
   }
 
-  function setBusy(button, busy, label) {
+  function busy(button, value, label) {
     if (!button) return;
-    button.disabled = busy;
-    if (busy) {
-      if (!button.dataset.oldText) button.dataset.oldText = button.textContent;
+    if (value) {
+      if (!button.dataset.originalText) button.dataset.originalText = button.textContent;
+      button.disabled = true;
       button.textContent = label;
     } else {
-      button.textContent = button.dataset.oldText || button.textContent;
+      button.disabled = false;
+      button.textContent = button.dataset.originalText || button.textContent;
     }
   }
 
   function showMethod(method) {
-    const email = method === "email";
-    emailPanel.hidden = !email;
-    mobilePanel.hidden = email;
-    emailTab.classList.toggle("active", email);
-    mobileTab.classList.toggle("active", !email);
+    const isEmail = method === "email";
+    emailPanel.hidden = !isEmail;
+    mobilePanel.hidden = isEmail;
+    emailTab.classList.toggle("active", isEmail);
+    mobileTab.classList.toggle("active", !isEmail);
     say("");
   }
 
@@ -142,8 +135,7 @@ export default function(component) {
     if (disposed) return;
     loginView.hidden = true;
     signedInView.hidden = false;
-    $("#imt-identity").textContent =
-      user.email || user.phoneNumber || "Verified subscriber";
+    $("#imt-identity").textContent = user.email || user.phoneNumber || "Verified subscriber";
   }
 
   function showLogin() {
@@ -153,34 +145,19 @@ export default function(component) {
   }
 
   async function initFirebase() {
-    if (state.auth) return;
-    if (state.initializing) return state.initializing;
-
-    state.initializing = (async () => {
-      const appMod = await import(
-        "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js"
-      );
-      const authMod = await import(
-        "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js"
-      );
-
-      state.app = appMod.getApps().length
-        ? appMod.getApp()
-        : appMod.initializeApp(data.firebaseConfig);
-      state.authModule = authMod;
-      state.auth = authMod.getAuth(state.app);
-      state.auth.languageCode = "en";
-      await authMod.setPersistence(
-        state.auth,
-        authMod.browserLocalPersistence
-      );
+    if (shared.auth) return;
+    if (shared.initializing) return shared.initializing;
+    shared.initializing = (async () => {
+      const appMod = await import("https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js");
+      const authMod = await import("https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js");
+      shared.app = appMod.getApps().length ? appMod.getApp() : appMod.initializeApp(data.firebaseConfig);
+      shared.authModule = authMod;
+      shared.auth = authMod.getAuth(shared.app);
+      shared.auth.languageCode = "en";
+      await authMod.setPersistence(shared.auth, authMod.browserLocalPersistence);
     })();
-
-    try {
-      await state.initializing;
-    } finally {
-      state.initializing = null;
-    }
+    try { await shared.initializing; }
+    finally { shared.initializing = null; }
   }
 
   async function publishLogin(user, method) {
@@ -198,171 +175,103 @@ export default function(component) {
   }
 
   async function sendEmailOTP() {
-    if (state.emailBusy) return;
+    if (emailBusy) return;
     const email = $("#imt-email").value.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return say("Enter a valid email address.", true);
-    }
-
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return say("Enter a valid email address.", true);
     const button = $("#imt-email-send");
-    state.emailBusy = true;
-    setBusy(button, true, "Sending OTP...");
+    emailBusy = true;
+    busy(button, true, "Sending OTP...");
     say("Sending OTP to your email...");
-
     try {
       const response = await fetch(data.apiBaseUrl + "/auth/email/send-otp", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({email})
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({email})
       });
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(payload.detail || "Unable to send OTP. Please try again.");
-      }
+      if (!response.ok) throw new Error(payload.detail || "Unable to send OTP. Please try again.");
+      if (disposed) return;
       $("#imt-email-otp-wrap").hidden = false;
       $("#imt-email").disabled = true;
       say("OTP sent. Check your inbox and spam folder. It expires in 5 minutes.");
       $("#imt-email-otp").focus();
-    } catch (error) {
-      say(error.message || "Email OTP request failed.", true);
-    } finally {
-      state.emailBusy = false;
-      setBusy(button, false);
-    }
+    } catch (error) { say(error.message || "Email OTP request failed.", true); }
+    finally { emailBusy = false; busy(button, false); }
   }
 
   async function verifyEmailOTP() {
-    if (state.emailBusy) return;
+    if (emailBusy) return;
     const email = $("#imt-email").value.trim().toLowerCase();
     const otp = $("#imt-email-otp").value.trim();
     if (!/^\d{6}$/.test(otp)) return say("Enter the 6-digit email OTP.", true);
-
     const button = $("#imt-email-verify");
-    state.emailBusy = true;
-    setBusy(button, true, "Verifying...");
+    emailBusy = true;
+    busy(button, true, "Verifying...");
     say("Verifying email OTP...");
-
     try {
       const response = await fetch(data.apiBaseUrl + "/auth/email/verify-otp", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({email, otp})
+        method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({email, otp})
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.detail || "OTP verification failed.");
-      if (!payload.custom_token) {
-        throw new Error("Secure login token was not returned by the server.");
-      }
-
+      if (!payload.custom_token) throw new Error("Secure login token was not returned by the server.");
       await initFirebase();
-      const credential = await state.authModule.signInWithCustomToken(
-        state.auth,
-        payload.custom_token
-      );
+      const credential = await shared.authModule.signInWithCustomToken(shared.auth, payload.custom_token);
       await publishLogin(credential.user, "email");
-    } catch (error) {
-      say(error.message || "Email verification failed.", true);
-    } finally {
-      state.emailBusy = false;
-      setBusy(button, false);
-    }
+    } catch (error) { say(error.message || "Email verification failed.", true); }
+    finally { emailBusy = false; busy(button, false); }
   }
 
-  async function clearPhoneVerifier() {
-    const oldVerifier = verifier;
-    verifier = null;
-    verifierNode = null;
-    if (oldVerifier) {
-      try {
-        await oldVerifier.clear();
-      } catch (error) {
-        console.warn("reCAPTCHA cleanup warning:", error);
-      }
-    }
-  }
-
-  async function initPhoneRecaptcha() {
+  async function makePhoneVerifier() {
     await initFirebase();
-    const host = $("#imt-recaptcha");
-    if (!host || !host.isConnected || disposed) {
-      throw new Error("Mobile verification area is not ready. Refresh and try again.");
+    if (disposed) throw new Error("Login panel was closed. Refresh the page and try again.");
+    if (verifier) return verifier;
+
+    // Use Firebase's documented invisible verifier anchored to the actual
+    // Send OTP button. Do not manually render, empty, or replace a CAPTCHA div.
+    const sendButton = $("#imt-mobile-send");
+    if (!sendButton || !sendButton.isConnected) {
+      throw new Error("Mobile login button is not attached. Refresh the page and try again.");
     }
-
-    // Reuse only if the verifier's original element is still in this component.
-    if (
-      verifier && verifierNode && verifierNode.isConnected &&
-      verifierNode.parentElement === host
-    ) {
-      return verifier;
-    }
-
-    await clearPhoneVerifier();
-    if (!host.isConnected || disposed) {
-      throw new Error("The login panel was refreshed. Please try again.");
-    }
-
-    host.replaceChildren();
-    const node = document.createElement("div");
-    node.id = "imt-phone-recaptcha-widget";
-    host.appendChild(node);
-    verifierNode = node;
-
-    const newVerifier = new state.authModule.RecaptchaVerifier(
-      state.auth,
-      node,
-      {size: "normal"}
+    verifier = new shared.authModule.RecaptchaVerifier(
+      shared.auth,
+      sendButton,
+      { size: "invisible" }
     );
-    verifier = newVerifier;
-
-    try {
-      await newVerifier.render();
-      if (disposed || !node.isConnected || node.parentElement !== host) {
-        throw new Error("CAPTCHA was removed while loading. Refresh and try again.");
-      }
-      return newVerifier;
-    } catch (error) {
-      await clearPhoneVerifier();
-      if (host.isConnected) host.replaceChildren();
-      throw error;
-    }
+    return verifier;
   }
 
   async function sendMobileOTP() {
-    if (state.mobileBusy) return;
+    if (mobileBusy) return;
     const phone = $("#imt-phone").value.replace(/\D/g, "");
-    if (!/^[6-9]\d{9}$/.test(phone)) {
-      return say("Enter a valid 10-digit Indian mobile number.", true);
-    }
-
+    if (!/^[6-9]\d{9}$/.test(phone)) return say("Enter a valid 10-digit Indian mobile number.", true);
     const button = $("#imt-mobile-send");
-    state.mobileBusy = true;
-    setBusy(button, true, "Preparing CAPTCHA...");
-    say("Preparing mobile verification. Complete the CAPTCHA if requested.");
-
+    mobileBusy = true;
+    busy(button, true, "Preparing verification...");
+    say("Preparing secure mobile verification...");
     try {
-      const phoneVerifier = await initPhoneRecaptcha();
+      const appVerifier = await makePhoneVerifier();
       if (disposed) return;
-      setBusy(button, true, "Sending OTP...");
-      confirmation = await state.authModule.signInWithPhoneNumber(
-        state.auth,
+      busy(button, true, "Sending OTP...");
+      // Do not call verifier.clear() or replace its button/container while
+      // signInWithPhoneNumber is waiting for Firebase reCAPTCHA verification.
+      confirmation = await shared.authModule.signInWithPhoneNumber(
+        shared.auth,
         "+91" + phone,
-        phoneVerifier
+        appVerifier
       );
+      if (disposed) return;
       $("#imt-mobile-otp-wrap").hidden = false;
       $("#imt-phone").disabled = true;
       say("Mobile OTP sent. Enter the code received by SMS.");
       $("#imt-mobile-otp").focus();
     } catch (error) {
       console.error("Firebase phone OTP error:", error);
-      say(error.message || "Unable to send mobile OTP. Check Firebase Phone Authentication settings.", true);
       confirmation = null;
-      await clearPhoneVerifier();
-      const host = $("#imt-recaptcha");
-      if (host && host.isConnected) host.replaceChildren();
-      $("#imt-phone").disabled = false;
+      // Keep the verifier and its anchor alive after failure. Firebase's
+      // verifier can be reused; destroying it here caused detached-widget errors.
+      say(error.message || "Unable to send mobile OTP. Please try again.", true);
     } finally {
-      state.mobileBusy = false;
-      setBusy(button, false);
+      mobileBusy = false;
+      if (!disposed) busy(button, false);
     }
   }
 
@@ -370,9 +279,8 @@ export default function(component) {
     if (!confirmation) return say("Request a mobile OTP first.", true);
     const code = $("#imt-mobile-otp").value.trim();
     if (!/^\d{6}$/.test(code)) return say("Enter the 6-digit mobile OTP.", true);
-
     const button = $("#imt-mobile-verify");
-    setBusy(button, true, "Verifying...");
+    busy(button, true, "Verifying...");
     say("Verifying mobile OTP...");
     try {
       const result = await confirmation.confirm(code);
@@ -380,95 +288,98 @@ export default function(component) {
     } catch (error) {
       console.error("Mobile OTP verification error:", error);
       say(error.message || "Incorrect or expired mobile OTP.", true);
-    } finally {
-      setBusy(button, false);
-    }
+    } finally { if (!disposed) busy(button, false); }
   }
 
   async function logout() {
     const button = $("#imt-logout");
-    setBusy(button, true, "Signing out...");
+    busy(button, true, "Signing out...");
     try {
       await initFirebase();
       confirmation = null;
-      await clearPhoneVerifier();
-      await state.authModule.signOut(state.auth);
+      await shared.authModule.signOut(shared.auth);
       setStateValue("auth", {signedOut: true});
       showLogin();
       say("You have been signed out.");
     } catch (error) {
       console.error("Firebase logout error:", error);
       say(error.message || "Unable to sign out. Please try again.", true);
-    } finally {
-      setBusy(button, false);
-    }
+    } finally { if (!disposed) busy(button, false); }
   }
 
-  emailTab.addEventListener("click", () => showMethod("email"));
-  mobileTab.addEventListener("click", () => showMethod("mobile"));
-  $("#imt-email-send").addEventListener("click", sendEmailOTP);
-  $("#imt-email-verify").addEventListener("click", verifyEmailOTP);
-  $("#imt-email-resend").addEventListener("click", sendEmailOTP);
-  $("#imt-mobile-send").addEventListener("click", sendMobileOTP);
-  $("#imt-mobile-verify").addEventListener("click", verifyMobileOTP);
-  $("#imt-logout").addEventListener("click", logout);
+  const handlers = {
+    emailTab: () => showMethod("email"),
+    mobileTab: () => showMethod("mobile"),
+    emailSend: sendEmailOTP,
+    emailVerify: verifyEmailOTP,
+    emailResend: sendEmailOTP,
+    mobileSend: sendMobileOTP,
+    mobileVerify: verifyMobileOTP,
+    logout
+  };
+  emailTab.addEventListener("click", handlers.emailTab);
+  mobileTab.addEventListener("click", handlers.mobileTab);
+  $("#imt-email-send").addEventListener("click", handlers.emailSend);
+  $("#imt-email-verify").addEventListener("click", handlers.emailVerify);
+  $("#imt-email-resend").addEventListener("click", handlers.emailResend);
+  $("#imt-mobile-send").addEventListener("click", handlers.mobileSend);
+  $("#imt-mobile-verify").addEventListener("click", handlers.mobileVerify);
+  $("#imt-logout").addEventListener("click", handlers.logout);
 
   showMethod("email");
 
-  // Replace any previous listener. Crucially, an initial signed-out event
-  // does NOT publish state to Streamlit and therefore cannot force a rerun.
   initFirebase().then(() => {
     if (disposed) return;
-    if (state.authUnsubscribe) state.authUnsubscribe();
-    state.authUnsubscribe = state.authModule.onAuthStateChanged(
-      state.auth,
-      async (user) => {
-        if (disposed) return;
-        if (user) {
-          try {
-            const idToken = await user.getIdToken();
-            if (disposed) return;
-            setStateValue("auth", {
-              idToken,
-              uid: user.uid,
-              email: user.email || null,
-              phoneNumber: user.phoneNumber || null,
-              loginMethod: user.email ? "email" : "mobile"
-            });
-            showSignedIn(user);
-            say("You are signed in.");
-          } catch (error) {
-            console.error("Unable to refresh Firebase login:", error);
-            say("Your login could not be refreshed. Please sign in again.", true);
-          }
-        } else {
-          showLogin();
-          // Do not call setStateValue for initial signed-out state.
+    if (shared.authUnsubscribe) shared.authUnsubscribe();
+    authListener = shared.authModule.onAuthStateChanged(shared.auth, async (user) => {
+      if (disposed) return;
+      if (user) {
+        try {
+          const idToken = await user.getIdToken();
+          if (disposed) return;
+          setStateValue("auth", {
+            idToken, uid: user.uid, email: user.email || null,
+            phoneNumber: user.phoneNumber || null,
+            loginMethod: user.email ? "email" : "mobile"
+          });
+          showSignedIn(user);
+          say("You are signed in.");
+        } catch (error) {
+          console.error("Unable to refresh Firebase login:", error);
+          say("Your login could not be refreshed. Please sign in again.", true);
         }
+      } else {
+        showLogin();
+        // No initial signed-out state update: it would cause an unnecessary rerun.
       }
-    );
+    });
+    shared.authUnsubscribe = authListener;
   }).catch((error) => {
     console.error("Firebase initialization failed:", error);
     say(error.message || "Unable to initialize secure login.", true);
   });
 
-  // Streamlit component cleanup hook, when available.
-  // If the component is removed, release its CAPTCHA resources.
-  if (typeof component.setCleanup === "function") {
-    component.setCleanup(() => {
-      disposed = true;
-      if (state.authUnsubscribe) {
-        state.authUnsubscribe();
-        state.authUnsubscribe = null;
-      }
-      const oldVerifier = verifier;
+  // Streamlit Components v2 requires cleanup to be RETURNED from this function.
+  return () => {
+    disposed = true;
+    emailTab.removeEventListener("click", handlers.emailTab);
+    mobileTab.removeEventListener("click", handlers.mobileTab);
+    $("#imt-email-send").removeEventListener("click", handlers.emailSend);
+    $("#imt-email-verify").removeEventListener("click", handlers.emailVerify);
+    $("#imt-email-resend").removeEventListener("click", handlers.emailResend);
+    $("#imt-mobile-send").removeEventListener("click", handlers.mobileSend);
+    $("#imt-mobile-verify").removeEventListener("click", handlers.mobileVerify);
+    $("#imt-logout").removeEventListener("click", handlers.logout);
+    if (authListener) {
+      authListener();
+      if (shared.authUnsubscribe === authListener) shared.authUnsubscribe = null;
+    }
+    // Only clear the verifier when Streamlit truly unmounts this component.
+    if (verifier) {
+      try { verifier.clear(); } catch (error) { console.warn("CAPTCHA cleanup:", error); }
       verifier = null;
-      verifierNode = null;
-      if (oldVerifier) {
-        try { oldVerifier.clear(); } catch (_) {}
-      }
-    });
-  }
+    }
+  };
 }
 """
 
@@ -487,9 +398,9 @@ def render_firebase_login():
             "firebaseConfig": FIREBASE_CONFIG,
             "apiBaseUrl": PAYMENT_API_URL,
         },
-default={"auth": None},
-on_auth_change=lambda: None,
-key="imt_passwordless_otp_login",
+        default={"auth": None},
+        on_auth_change=lambda: None,
+        key="imt_passwordless_otp_login",
         width="stretch",
         height=410,
     )
@@ -503,15 +414,9 @@ key="imt_passwordless_otp_login",
             st.session_state["imt_firebase_auth"] = dict(auth_data)
             return dict(auth_data)
 
-    # Keep the last server-side copy while Firebase restores the browser session.
     return st.session_state.get("imt_firebase_auth")
 
 
 def logout_firebase_user():
-    """
-    Clear Streamlit-side auth data.
-
-    Firebase browser sign-out is performed by the Logout control rendered
-    inside the login component, so this function alone is not a browser sign-out.
-    """
+    """Clear Streamlit-side auth data; browser sign-out is handled by the component."""
     st.session_state.pop("imt_firebase_auth", None)
