@@ -655,16 +655,69 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.caption("Choose a workspace below. Each scanner runs independently, so you can explore results without leaving the terminal.")
 
-with st.expander("📱 Subscriber Login — Mobile OTP", expanded=False):
-    auth_data = render_firebase_login()
+st.caption(
+    "Choose a workspace below. Each scanner runs independently, "
+    "so you can explore results without leaving the terminal."
+)
 
-    if auth_data:
-        st.success("Mobile number verified.")
-        st.caption(
-            f"Logged-in mobile: {auth_data.get('phoneNumber', '')}"
+# =========================================================
+# PROFESSIONAL SUBSCRIBER ACCOUNT PANEL
+# =========================================================
+
+st.markdown("""
+<style>
+.imt-account-title {
+    font-size: 21px;
+    font-weight: 750;
+    margin-bottom: 4px;
+}
+.imt-account-subtitle {
+    color: #94a3b8;
+    font-size: 13px;
+    margin-bottom: 12px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+left_space, right_area = st.columns([1.15, 1])
+
+with right_area:
+    with st.container(border=True):
+        st.markdown(
+            '<div class="imt-account-title">'
+            '🔐 Subscriber Account</div>'
+            '<div class="imt-account-subtitle">'
+            'Secure access to your market scanners</div>',
+            unsafe_allow_html=True
         )
+
+        auth_data = st.session_state.get("imt_firebase_auth")
+
+        if auth_data:
+            identity = (
+                auth_data.get("email")
+                or auth_data.get("phoneNumber")
+                or "Verified subscriber"
+            )
+            st.success(f"Signed in: {identity}")
+
+        with st.expander(
+            "Sign In / Create Account",
+            expanded=False
+        ):
+            auth_data = render_firebase_login()
+
+            if auth_data:
+                identity = (
+                    auth_data.get("email")
+                    or auth_data.get("phoneNumber")
+                    or "Verified subscriber"
+                )
+                st.success(f"Signed in: {identity}")
+
+# Scanner navigation remains unchanged below this section.
+
 
 (
     tab_pattern,
