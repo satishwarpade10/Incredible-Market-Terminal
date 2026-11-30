@@ -3,6 +3,7 @@ import json
 import hmac
 import hashlib
 import secrets
+import logging
 import urllib.request
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Incredible Market Terminal Payment API")
+logger = logging.getLogger("imt.email_otp")
 
 # ---------- Configuration ----------
 
@@ -164,12 +166,22 @@ def _send_resend_email(to_email: str, otp: str):
             if response.status not in (200, 201, 202):
                 raise HTTPException(status_code=502, detail="Email provider rejected the request")
     except urllib.error.HTTPError as exc:
-        # Do not return provider response content; it may contain sensitive details.
+        # Log Resend's rejection reason for diagnosis, but never expose it to the browser.
+        try:
+            provider_error = exc.read().decode("utf-8", errors="replace")[:1000]
+        except Exception:
+            provider_error = "<could not read provider response>"
+        logger.error(
+            "Resend rejected OTP email: HTTP %s; response=%s",
+            exc.code,
+            provider_error,
+        )
         raise HTTPException(
             status_code=502,
-            detail="Resend could not send the email. Check your sender-domain verification and API key.",
+            detail="Resend rejected the email request. Check Render application logs for the provider error.",
         ) from exc
     except (urllib.error.URLError, TimeoutError) as exc:
+        logger.exception("Could not contact Resend email API: %s", getattr(exc, "reason", str(exc)))
         raise HTTPException(status_code=502, detail="Unable to contact the email service") from exc
 
 
