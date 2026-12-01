@@ -1,0 +1,319 @@
+
+## app.py
+
+
+## fin1.py
+--- previous/fin1.py
++++ new/fin1.py
+@@ -18,6 +18,7 @@
+ import requests
+ import streamlit as st
+ import yfinance as yf
++from precision_engine import enrich_candidates, backtest_signal_rules, walk_forward_holdout
+ PAYMENT_API_BASE_URL = "https://imt-payment-api.onrender.com"
+ IST = ZoneInfo("Asia/Kolkata")
+ MARKET_OPEN = time(9, 15)
+@@ -1465,6 +1466,18 @@
+     result = pd.DataFrame(rows).sort_values(by=[sort_col, "DayChgPct"], ascending=[False, False]).reset_index(drop=True)
+     if not legacy_snapshot:
+         result = _add_precision_intelligence(result, source_tag)
++        engine = (
++            "investment" if "investment" in source_tag else
++            "swing" if "swing" in source_tag else
++            "fno_intraday" if "intraday" in source_tag else
++            "fno_positional" if "positional" in source_tag else
++            "fno_index"
++        )
++        try:
++            result = enrich_candidates(result, engine=engine, max_detail=10 if engine == "investment" else 8)
++        except Exception as exc:
++            result["PrecisionDataStatus"] = f"Enrichment unavailable: {type(exc).__name__}"
++            result["PrecisionRank"] = np.arange(1, len(result) + 1)
+     return result
+ 
+ 
+@@ -1525,7 +1538,7 @@
+     candidates=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+     with st.expander("Recommendations & Exit Alerts",expanded=False):
+         st.caption("Only admin-approved recommendations are visible to active subscribers. Alerts require trusted market-price updates. TechnicalScore ranks available evidence; it is not a probability of profit.")
+-        if not candidates.empty:
++        if st.session_state.get("imt_is_admin") is True and not candidates.empty:
+             options={f"{r.get('Ticker')} · {r.get('Timeframe','')} · ₹{float(r.get('Close',0)):.2f}":r for _,r in candidates.iterrows()}
+             chosen=st.selectbox("Candidate for admin review",list(options),key=f"rec_candidate_{module_key}_{setup_type}")
+             row=options[chosen]
+@@ -1535,8 +1548,22 @@
+                     "direction":"LONG","timeframe":str(row.get("Timeframe",setup_type)),
+                     "entry":float(row.get("Close")),"stop_loss":float(row.get("StopLoss")),
+                     "target_1":float(row.get("Target1R")),"target_2":float(row.get("Target2R")),
+-                    "rationale":f"Scanner candidate: {row.get('Setup',row.get('Pattern','Technical setup'))}. Momentum {row.get('MomentumReturnPct','n/a')}%.",
+-                    "risk_note":"Underlying price levels only. Options premium, option-chain liquidity and OI are not supplied by this data source.",
++                    "rationale":f"Scanner candidate: {row.get('Setup',row.get('Pattern','Technical setup'))}. Momentum {row.get('MomentumReturnPct','n/a')}%. Precision score {row.get('PrecisionScore',row.get('TechnicalScore','n/a'))}.",
++                    "risk_note":"Underlying price levels only. Verify timestamps, liquidity, brokerage, slippage and all provider data before acting.",
++                    "precision_score":float(row.get("PrecisionScore",row.get("TechnicalScore",0)) or 0),
++                    "atr14":(float(row.get("ATR14")) if pd.notna(row.get("ATR14")) and float(row.get("ATR14")) > 0 else None),
++                    "analysis":{
++                        k:(None if pd.isna(row.get(k)) else (row.get(k).item() if hasattr(row.get(k), "item") else row.get(k)))
++                        for k in ["TechnicalScore","TechnicalEvidence","PrecisionScore","PrecisionRank","FundamentalQualityScore","MarketRegime","MarketFactorNote",
++                                  "MarketVolatility","IndiaVIX","MarketBreadthPct","Sector",
++                                  "SectorReturn3M","NiftyReturn3M","SectorVsNifty3M","SectorBreadthPct",
++                                  "SectorBreadthSample","StockReturn3M","StockVsSectorRS3M","NewsDataStatus",
++                                  "NewsCatalystScore","NewsHeadlines","RevenueGrowthPct","EarningsGrowthPct",
++                                  "ProfitMarginPct","ROEPct","DebtToEquity","PE","ForwardPE","PriceToBook",
++                                  "FundamentalDataStatus","OptionChainStatus","NearestOptionExpiry",
++                                  "CallOpenInterest","PutOpenInterest","PutCallOIRatio"]
++                        if k in row.index
++                    },
+                 }
+                 try:
+                     resp=requests.post(f"{PAYMENT_API_BASE_URL}/recommendations",json=payload,headers=headers,timeout=20)
+@@ -1550,8 +1577,8 @@
+                     st.error(f"Recommendation API unavailable: {exc}")
+         # Admin review centre is hidden from subscribers by API authorization.
+         try:
+-            admin_resp=requests.get(f"{PAYMENT_API_BASE_URL}/recommendations/admin",headers=headers,timeout=12)
+-            if admin_resp.status_code==200:
++            admin_resp=requests.get(f"{PAYMENT_API_BASE_URL}/recommendations/admin",headers=headers,timeout=12) if st.session_state.get("imt_is_admin") is True else None
++            if admin_resp is not None and admin_resp.status_code==200:
+                 st.markdown("**Private Admin Review Centre**")
+                 records=admin_resp.json().get("recommendations",[])
+                 records=[r for r in records if r.get("module")==module_key]
+@@ -1588,7 +1615,7 @@
+                             st.success("Recommendation closed.") if rr.ok else st.error(rr.text[:250])
+                 else:
+                     st.info("No recommendations have been submitted for this scanner.")
+-            elif admin_resp.status_code not in (401,403):
++            elif admin_resp is not None and admin_resp.status_code not in (401,403):
+                 st.warning("Admin review service is temporarily unavailable.")
+         except requests.RequestException:
+             st.caption("Admin review service is currently unreachable.")
+@@ -1670,15 +1697,25 @@
+         st.warning("No index snapshot data returned right now.")
+     st.markdown(f"#### NSE Index Setups · {active_tf}")
+     if idx_setups_df is not None and not idx_setups_df.empty:
+-        st.dataframe(idx_setups_df,width='stretch',hide_index=True)
++        st.markdown("**Ranked index shortlist (top 10)**")
++        st.dataframe(idx_setups_df.head(10),width='stretch',hide_index=True)
+     else:
+         st.info("NO HIGH-QUALITY SETUP in the selected index timeframe.")
+     st.markdown(f"#### {st.session_state.get('paid_fno_scan_mode',scan_mode)} F&O Stock Setups · {active_tf}")
++    st.caption("Precision ranking combines available technical, sector-relative, scanned-universe sector breadth, news and (where returned) option-chain evidence. Sector breadth is based only on this scan's universe, not every NSE constituent. Missing provider data is marked unavailable; score is not a profit probability.")
+     if fno_df is not None and not fno_df.empty:
+-        st.dataframe(fno_df,width='stretch',hide_index=True)
+-        pick=st.selectbox("Inspect real-time chart",fno_df["Ticker"].tolist(),key="paid_fno_chart_pick")
++        st.markdown("**Ranked F&O shortlist (top 10)**")
++        st.dataframe(fno_df.head(10),width='stretch',hide_index=True)
++        pick=st.selectbox("Inspect real-time chart",fno_df.head(10)["Ticker"].tolist(),key="paid_fno_chart_pick")
+         row=fno_df[fno_df["Ticker"]==pick].iloc[0]
+         render_realtime_stock_chart(ticker=str(pick),interval="5m" if active_tf in {"5m","10m","15m","30m","1h","4h"} else "1d",period="5d" if active_tf not in {"1d","1w","1mo"} else "1y",stop_loss=row.get("StopLoss"),target_1r=row.get("Target1R"),target_2r=row.get("Target2R"))
++        if st.button("Run chronological holdout validation (research only)", key="fno_holdout_btn"):
++            try:
++                hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
++                bt = walk_forward_holdout(hist, horizon=max(1, int(lookback)))
++                st.json(bt)
++            except Exception as exc:
++                st.warning(f"Historical check unavailable: {exc}")
+     else:
+         st.info("NO HIGH-QUALITY SETUP in the selected F&O stock universe.")
+ 
+@@ -1726,8 +1763,16 @@
+         st.warning("No swing setups met your return or 50-DMA filter. Lower the minimum return threshold and scan again.")
+         return
+ 
+-    st.dataframe(df, width='stretch', hide_index=True)
+-    pick = st.selectbox("Select a swing stock for chart", df["Ticker"].tolist(), key="swing_chart_pick")
++    st.markdown("**Ranked Swing shortlist (top 10)**")
++    st.dataframe(df.head(10), width='stretch', hide_index=True)
++    pick = st.selectbox("Select a swing stock for chart", df.head(10)["Ticker"].tolist(), key="swing_chart_pick")
++    if st.button("Run chronological holdout validation (research only)", key="swing_backtest_btn"):
++        try:
++            hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
++            bt = walk_forward_holdout(hist, horizon=max(1, int(swing_lb)))
++            st.json(bt)
++        except Exception as exc:
++            st.warning(f"Historical check unavailable: {exc}")
+     row = df[df["Ticker"] == pick].iloc[0]
+     render_realtime_stock_chart(
+         ticker=str(pick),
+@@ -1778,8 +1823,16 @@
+         st.warning("No investment stocks matched the 200-DMA filter right now.")
+         return
+ 
+-    st.dataframe(df, width='stretch', hide_index=True)
+-    pick = st.selectbox("Select an investment stock for chart", df["Ticker"].tolist(), key="inv_chart_pick")
++    st.markdown("**Ranked Investment shortlist (top 10)**")
++    st.dataframe(df.head(10), width='stretch', hide_index=True)
++    pick = st.selectbox("Select an investment stock for chart", df.head(10)["Ticker"].tolist(), key="inv_chart_pick")
++    if st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):
++        try:
++            hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
++            bt = walk_forward_holdout(hist, horizon=max(1, int(inv_lb)))
++            st.json(bt)
++        except Exception as exc:
++            st.warning(f"Historical check unavailable: {exc}")
+     row = df[df["Ticker"] == pick].iloc[0]
+     render_realtime_stock_chart(
+         ticker=str(pick),
+
+## payment_api.py
+--- previous/payment_api.py
++++ new/payment_api.py
+@@ -28,6 +28,7 @@
+ RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET")
+ RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET")
+ ADMIN_UID = os.environ.get("ADMIN_UID")
++MARKET_DATA_WEBHOOK_SECRET = os.environ.get("MARKET_DATA_WEBHOOK_SECRET")
+ RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
+ # Use a sender on a domain verified in Resend. For initial testing only,
+ # Resend permits onboarding@resend.dev to send to the account owner's address.
+@@ -135,6 +136,9 @@
+     target_2: float = Field(gt=0)
+     rationale: str = Field(default="", max_length=2000)
+     risk_note: str = Field(default="", max_length=1000)
++    precision_score: float = Field(default=0, ge=0, le=100)
++    atr14: float | None = Field(default=None, gt=0)
++    analysis: dict = Field(default_factory=dict)
+ 
+ 
+ class RecommendationLevels(BaseModel):
+@@ -142,6 +146,12 @@
+     stop_loss: float = Field(gt=0)
+     target_1: float = Field(gt=0)
+     target_2: float = Field(gt=0)
++
++
++class TrustedPriceUpdate(BaseModel):
++    prices: dict[str, float]
++    reversal_signals: dict[str, bool] = Field(default_factory=dict)
++    source: str = Field(default="trusted_market_feed", min_length=3, max_length=80)
+ 
+ # ---------- Email OTP helpers ----------
+ 
+@@ -944,7 +954,7 @@
+ def list_admin_recommendations(authorization: str = Header(None)):
+     require_admin(authorization)
+     docs = db.collection(REC_COLLECTION).stream()
+-    admin_fields = ("id", "symbol", "module", "setup_type", "direction", "timeframe", "entry", "stop_loss", "target_1", "target_2", "rationale", "risk_note", "status", "created_at", "published_at", "closed_at")
++    admin_fields = ("id", "symbol", "module", "setup_type", "direction", "timeframe", "entry", "stop_loss", "target_1", "target_2", "rationale", "risk_note", "precision_score", "atr14", "analysis", "status", "created_at", "published_at", "closed_at")
+     records = [{k:v for k,v in _recommendation_dict(d).items() if k in admin_fields} for d in docs]
+     records.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+     return {"recommendations": records}
+@@ -1013,21 +1023,110 @@
+     return {"recommendations": records}
+ 
+ 
++@app.post("/recommendations/price-update")
++def trusted_recommendation_price_update(
++    data: TrustedPriceUpdate,
++    authorization: str = Header(None),
++    x_market_feed_secret: str = Header(None),
++):
++    """Secret-authenticated bridge for a licensed market-data worker to evaluate live exits."""
++    secret_ok = bool(MARKET_DATA_WEBHOOK_SECRET and x_market_feed_secret and
++                     hmac.compare_digest(MARKET_DATA_WEBHOOK_SECRET, x_market_feed_secret))
++    if not secret_ok:
++        require_admin(authorization)
++    now = datetime.now(timezone.utc)
++    prices = {str(k).strip().upper(): float(v) for k, v in data.prices.items()
++              if str(k).strip() and isinstance(v, (int, float)) and float(v) > 0}
++    if not prices:
++        raise HTTPException(status_code=422, detail="At least one positive symbol price is required")
++    docs = db.collection(REC_COLLECTION).where("status", "==", "published").stream()
++    created = []
++    for doc in docs:
++        rec = doc.to_dict() or {}
++        symbol = str(rec.get("symbol", "")).upper()
++        if symbol not in prices:
++            continue
++        price = prices[symbol]
++        direction = rec.get("direction", "LONG")
++        levels = {k: float(rec[k]) for k in ("stop_loss", "target_1", "target_2") if rec.get(k) is not None}
++        state = rec.get("monitor_state", {})
++        trigger = None
++        trailing = state.get("trailing_stop")
++        atr14 = rec.get("atr14")
++        if direction == "LONG":
++            effective_stop = max(float(levels.get("stop_loss", -float("inf"))), float(trailing)) if trailing is not None else levels.get("stop_loss", -float("inf"))
++            if price <= effective_stop:
++                trigger = ("TRAILING_STOP" if trailing is not None and float(trailing) > float(levels.get("stop_loss", -float("inf"))) else "STOP_LOSS",
++                           "Trailing stop reached" if trailing is not None and float(trailing) > float(levels.get("stop_loss", -float("inf"))) else "Stop loss reached")
++            elif price >= levels.get("target_2", float("inf")):
++                trigger = ("TARGET_2", "Target 2 reached")
++            elif price >= levels.get("target_1", float("inf")) and not state.get("target_1_reached"):
++                trigger = ("TARGET_1", "Target 1 reached; consider planned partial profit")
++            if atr14 and not trigger:
++                trailing = max(float(trailing or levels.get("stop_loss", -float("inf"))), price - 2.0 * float(atr14))
++        else:
++            effective_stop = min(float(levels.get("stop_loss", float("inf"))), float(trailing)) if trailing is not None else levels.get("stop_loss", float("inf"))
++            if price >= effective_stop:
++                trigger = ("TRAILING_STOP" if trailing is not None and float(trailing) < float(levels.get("stop_loss", float("inf"))) else "STOP_LOSS",
++                           "Trailing stop reached" if trailing is not None and float(trailing) < float(levels.get("stop_loss", float("inf"))) else "Stop loss reached")
++            elif price <= levels.get("target_2", -float("inf")):
++                trigger = ("TARGET_2", "Target 2 reached")
++            elif price <= levels.get("target_1", -float("inf")) and not state.get("target_1_reached"):
++                trigger = ("TARGET_1", "Target 1 reached; consider planned partial profit")
++            if atr14 and not trigger:
++                trailing = min(float(trailing or levels.get("stop_loss", float("inf"))), price + 2.0 * float(atr14))
++        if not trigger and data.reversal_signals.get(symbol) is True:
++            trigger = ("REVERSAL", "Trusted feed flagged a confirmed technical reversal")
++        new_state = {**state, **({"target_1_reached": True} if trigger and trigger[0] == "TARGET_1" else {})}
++        if trailing is not None:
++            new_state["trailing_stop"] = float(trailing)
++        db.collection(REC_COLLECTION).document(doc.id).update({
++            "last_monitored_price": price, "last_price_update_at": now,
++            "monitor_state": new_state
++        })
++        if not trigger:
++            continue
++        event_id = f"{doc.id}_{trigger[0]}"
++        alert_ref = db.collection("imt_recommendation_alerts").document(event_id)
++        if alert_ref.get().exists:
++            continue
++        alert_ref.set({
++            "recommendation_id": doc.id, "symbol": symbol, "module": rec.get("module"),
++            "trigger": trigger[0], "message": trigger[1], "trigger_price": price,
++            "direction": direction, "timeframe": rec.get("timeframe"),
++            "triggered_at": now, "source": data.source,
++        })
++        created.append({"symbol": symbol, "trigger": trigger[0]})
++        if trigger[0] in ("TARGET_2", "STOP_LOSS", "TRAILING_STOP"):
++            db.collection(REC_COLLECTION).document(doc.id).update({
++                "status": "closed", "closed_at": now, "close_reason": trigger[0]
++            })
++    return {"success": True, "updated_symbols": len(prices), "alerts_created": created}
++
++
+ @app.get("/recommendation-alerts")
+ def list_recommendation_alerts(authorization: str = Header(None)):
+-    user = verify_user(authorization)
++    verify_user(authorization)
+     status = subscription_status(authorization)
+     allowed = {k for k, v in status["subscriptions"].items() if v.get("active")}
+     if status.get("is_admin"):
+         allowed = {"fno_index", "swing", "investment"}
+     if not allowed:
+         raise HTTPException(status_code=403, detail="An active module subscription is required")
+-    # Alerts are stored separately by a trusted market-price updater. This API
+-    # deliberately returns an empty list until such a feed has posted alerts.
+-    return {"alerts": []}
+-
+-
+-# ---------- Subscriber-only stock list ----------
++    docs = db.collection("imt_recommendation_alerts").stream()
++    records = []
++    for doc in docs:
++        data = doc.to_dict() or {}
++        if data.get("module") not in allowed:
++            continue
++        records.append({
++            "symbol": data.get("symbol"), "module": data.get("module"),
++            "trigger": data.get("trigger"), "message": data.get("message"),
++            "trigger_price": data.get("trigger_price"), "direction": data.get("direction"),
++            "timeframe": data.get("timeframe"), "triggered_at": data.get("triggered_at"),
++        })
++    records.sort(key=lambda r: r.get("triggered_at") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
++    return {"alerts": records}
+ 
+ @app.get("/stock-list")
+ def get_stock_list(authorization: str = Header(None)):
+
+## firebase_login.py
