@@ -1275,6 +1275,10 @@ def _render_subscription_gate(
                             name: "Incredible Market Terminal",
                             description: data.plan_name,
                             order_id: data.order_id,
+                            // Use a server callback so mobile bank redirects do not depend
+                            // on the Streamlit iframe's JavaScript handler remaining alive.
+                            callback_url: data.api_url + "/razorpay-callback",
+                            redirect: true,
                             // Keep the normal Razorpay methods available, including UPI QR/app flows.
                             method: {{
                                 upi: true,
@@ -1282,40 +1286,7 @@ def _render_subscription_gate(
                                 card: true,
                                 wallet: true
                             }},
-                            handler: async function(response) {{
-                                document.getElementById("payment-status").innerText =
-                                    "Verifying payment securely...";
-
-                                try {{
-                                    const result = await fetch(
-                                        data.api_url + "/verify-payment",
-                                        {{
-                                            method: "POST",
-                                            headers: {{
-                                                "Content-Type": "application/json",
-                                                "Authorization": "Bearer " + data.token
-                                            }},
-                                            body: JSON.stringify({{
-                                                razorpay_order_id: response.razorpay_order_id,
-                                                razorpay_payment_id: response.razorpay_payment_id,
-                                                razorpay_signature: response.razorpay_signature
-                                            }})
-                                        }}
-                                    );
-
-                                    const body = await result.json().catch(() => ({{}}));
-
-                                    if (!result.ok) {{
-                                        throw new Error(body.detail || ("Verification failed (HTTP " + result.status + ")"));
-                                    }}
-
-                                    document.getElementById("payment-status").innerText =
-                                        "Payment verified and subscription activated. Return to the app and click Refresh subscription access.";
-                                }} catch (error) {{
-                                    document.getElementById("payment-status").innerText =
-                                        "Verification error: " + error.message;
-                                }}
-                            }},
+                            // Successful payments are verified by /razorpay-callback on the server.
                             modal: {{
                                 ondismiss: function() {{
                                     document.getElementById("payment-status").innerText =
