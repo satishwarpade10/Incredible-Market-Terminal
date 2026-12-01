@@ -17,7 +17,6 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import yfinance as yf
-import streamlit.components.v1 as components
 PAYMENT_API_BASE_URL = "https://imt-payment-api.onrender.com"
 IST = ZoneInfo("Asia/Kolkata")
 MARKET_OPEN = time(9, 15)
@@ -230,36 +229,56 @@ def fetch_batch_ohlcv(
     period: str,
     batch_size: int = 40,
 ) -> Dict[str, pd.DataFrame]:
+    """Fetch Yahoo Finance OHLCV in resilient batches; skip failed batches safely."""
     results: Dict[str, pd.DataFrame] = {}
+    clean_tickers = list(dict.fromkeys(
+        str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
+    ))
+    if not clean_tickers:
+        return results
+
+    batch_size = max(1, int(batch_size))
     yf_logger = logging.getLogger("yfinance")
-    prev_level = yf_logger.level
+    previous_level = yf_logger.level
     yf_logger.setLevel(logging.CRITICAL)
 
     try:
-        for i in range(0, len(tickers), batch_size):
-            batch = tickers[i : i + batch_size]
-            if not batch:
+        for i in range(0, len(clean_tickers), batch_size):
+            batch = clean_tickers[i:i + batch_size]
+            try:
+                stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+                    raw = yf.download(
+                        tickers=" ".join(batch),
+                        period=period,
+                        interval=interval,
+                        group_by="ticker",
+                        threads=True,
+                        auto_adjust=False,
+                        progress=False,
+                        timeout=25,
+                    )
+            except Exception as exc:
+                logging.getLogger("imt.market_data").warning(
+                    "Yahoo Finance batch failed (%s, %s): %s", interval, ",".join(batch[:5]), exc
+                )
                 continue
 
-            buf_out, buf_err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-                raw = yf.download(
-                    tickers=" ".join(batch),
-                    period=period,
-                    interval=interval,
-                    group_by="ticker",
-                    threads=True,
-                    auto_adjust=False,
-                    progress=False,
-                )
+            if raw is None or raw.empty:
+                continue
 
-            for tkr in batch:
-                sliced = _extract_ticker_slice(raw, tkr, total_tickers=len(batch))
-                norm = _normalize_single_ohlcv(sliced)
-                if not norm.empty:
-                    results[tkr] = norm
+            for ticker in batch:
+                try:
+                    sliced = _extract_ticker_slice(raw, ticker, total_tickers=len(batch))
+                    normalized = _normalize_single_ohlcv(sliced)
+                    if not normalized.empty:
+                        results[ticker] = normalized
+                except Exception as exc:
+                    logging.getLogger("imt.market_data").warning(
+                        "Could not normalize %s market data: %s", ticker, exc
+                    )
     finally:
-        yf_logger.setLevel(prev_level)
+        yf_logger.setLevel(previous_level)
 
     return results
 
@@ -589,6 +608,11 @@ def fetch_realtime_stock_chart_data(ticker: str, interval: str = "5m", period: s
                 threads=False,
             )
         return _normalize_single_ohlcv(raw)
+    except Exception as exc:
+        logging.getLogger("imt.market_data").warning(
+            "Chart data request failed for %s (%s, %s): %s", ticker, interval, period, exc
+        )
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
     finally:
         yf_logger.setLevel(prev)
 
@@ -1118,19 +1142,16 @@ def _render_subscription_gate(
     subtitle: str,
     plans: List[Tuple[str, str, str]],
 ) -> bool:
-
+    """Check module entitlement and provide a persistent hosted Razorpay checkout link."""
     st.markdown(f"### {title}")
     st.caption(subtitle)
 
     auth_data = st.session_state.get("imt_firebase_auth")
-
     if not auth_data:
         st.info(
-    "Subscriber access required. Please sign in or create an account "
-    "using Email & Password or Mobile OTP in the Subscriber Account "
-    "section above. After signing in, you can view subscription plans "
-    "and unlock this scanner."
-)
+            "Subscriber access required. Please sign in or create an account "
+            "using Email & Password or Mobile OTP in the Subscriber Account section."
+        )
         return False
 
     if isinstance(auth_data, dict):
@@ -1139,192 +1160,137 @@ def _render_subscription_gate(
         id_token = getattr(auth_data, "idToken", None)
 
     if not id_token:
-        st.error("Firebase login token is unavailable. Please log in again.")
+        st.error("Your secure login token is unavailable. Please sign in again.")
         return False
 
     headers = {"Authorization": f"Bearer {id_token}"}
-
     plan_ids = {
         "fno_index": ["fno_monthly", "fno_6months", "fno_annual"],
         "swing": ["swing_monthly", "swing_6months", "swing_annual"],
         "investment": ["investment_annual"],
     }
+    pending_key = f"imt_pending_checkout_{module_key}"
 
     try:
-        status_response = requests.get(
+        response = requests.get(
             f"{PAYMENT_API_BASE_URL}/subscription-status",
             headers=headers,
-            timeout=20,
+            timeout=15,
         )
-
-        if status_response.status_code == 401:
-            st.warning(
-                "Your secure login token has expired. The login panel is refreshing "
-                "your Firebase session. Please wait a moment, then click below."
-            )
-            if st.button(
-                "Retry secure login",
-                key=f"retry_firebase_session_{module_key}",
-                use_container_width=True,
-            ):
+        if response.status_code == 401:
+            st.warning("Your secure login session needs refreshing. Please sign in again.")
+            if st.button("Retry subscription check", key=f"retry_subscription_check_{module_key}", use_container_width=True):
                 st.rerun()
             return False
-
-        status_response.raise_for_status()
-        try:
-            status_data = status_response.json()
-        except ValueError:
-            st.error("The payment server returned an unreadable subscription response.")
-            return False
-
-        subscription = (status_data.get("subscriptions") or {}).get(module_key, {})
-        if subscription.get("active"):
-            st.success("Your subscription is active.")
-            expiry = subscription.get("expires_at")
-            if expiry:
-                st.caption(f"Subscription expiry: {expiry}")
-            return True
-
+        response.raise_for_status()
+        status_data = response.json()
     except requests.Timeout:
-        st.error("Subscription check timed out. Please try again.")
+        st.error("Subscription check timed out. Please try again in a moment.")
         return False
-    except requests.RequestException as exc:
-        st.error(f"Could not check subscription status: {exc}")
+    except (requests.RequestException, ValueError) as exc:
+        st.error(f"Could not check subscription access: {exc}")
         return False
 
+    subscription = (status_data.get("subscriptions") or {}).get(module_key, {}) or {}
+    if subscription.get("active"):
+        st.session_state.pop(pending_key, None)
+        st.success("Your subscription is active. Scanner access is unlocked.")
+        expiry = subscription.get("expires_at")
+        if expiry:
+            st.caption(f"Access valid until: {expiry}")
+        return True
 
     st.warning("An active subscription is required for this scanner.")
-
     selected_plan_ids = plan_ids.get(module_key, [])
-
     if not selected_plan_ids:
         st.error("No payment plans are configured for this scanner.")
         return False
 
-    cols = st.columns(len(plans))
+    pending = st.session_state.get(pending_key)
+    if pending:
+        age = datetime.now(IST).timestamp() - float(pending.get("created_at", 0))
+        if age > 45 * 60:
+            st.session_state.pop(pending_key, None)
+            pending = None
 
+    cols = st.columns(max(1, len(plans)))
     for idx, (plan_name, price_label, billing_note) in enumerate(plans):
+        plan_id = selected_plan_ids[idx] if idx < len(selected_plan_ids) else None
         with cols[idx]:
             st.markdown(
-                f"""
-                <div style="border:1px solid #cbd5e1;
-                border-radius:12px;padding:1rem;
-                background:#f8fafc;margin-bottom:0.6rem;">
-                    <div style="font-weight:700;color:#0f172a;">
-                        {plan_name}
-                    </div>
-                    <div style="font-weight:800;font-size:1.35rem;
-                    color:#059669;margin:0.3rem 0;">
-                        {price_label}
-                    </div>
-                    <div style="font-size:0.84rem;color:#475569;">
-                        {billing_note}
-                    </div>
+                f'''
+                <div style="border:1px solid #dbe3ed;border-radius:16px;
+                padding:1.1rem;background:linear-gradient(145deg,#ffffff,#f5f8fc);
+                margin-bottom:.75rem;min-height:126px;
+                box-shadow:0 4px 14px rgba(15,23,42,.05);">
+                    <div style="font-weight:750;color:#0f172a;">{plan_name}</div>
+                    <div style="font-weight:850;font-size:1.4rem;color:#047857;margin:.4rem 0;">{price_label}</div>
+                    <div style="font-size:.84rem;color:#475569;line-height:1.45;">{billing_note}</div>
                 </div>
-                """,
+                ''',
                 unsafe_allow_html=True,
             )
-
-            if idx >= len(selected_plan_ids):
+            if not plan_id:
                 continue
-
-            plan_id = selected_plan_ids[idx]
 
             if st.button(
                 f"Subscribe: {plan_name}",
                 key=f"subscribe_{module_key}_{plan_id}",
+                type="primary",
                 use_container_width=True,
             ):
                 try:
-                    order_response = requests.post(
-                        f"{PAYMENT_API_BASE_URL}/create-order",
-                        json={"plan_id": plan_id},
-                        headers=headers,
-                        timeout=20,
+                    existing = st.session_state.get(pending_key)
+                    existing_age = (
+                        datetime.now(IST).timestamp() - float(existing.get("created_at", 0))
+                        if existing and existing.get("plan_id") == plan_id else 10**9
                     )
-                    order_response.raise_for_status()
-                    order = order_response.json()
-
-                    import json
-
-                    checkout_data = {
-                        "order_id": order["order_id"],
-                        "amount": order["amount"],
-                        "currency": order["currency"],
-                        "key_id": order["key_id"],
-                        "api_url": PAYMENT_API_BASE_URL,
-                        "token": id_token,
-                        "plan_name": plan_name,
-                    }
-
-                    checkout_json = json.dumps(checkout_data)
-
-                    components.html(
-                        f"""
-                        <div id="payment-status">
-                            <p>Opening secure Razorpay checkout...</p>
-                        </div>
-                        <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-                        <script>
-                        const data = {checkout_json};
-
-                        const options = {{
-                            key: data.key_id,
-                            amount: data.amount,
-                            currency: data.currency,
-                            name: "Incredible Market Terminal",
-                            description: data.plan_name,
-                            order_id: data.order_id,
-                            // Use a server callback so mobile bank redirects do not depend
-                            // on the Streamlit iframe's JavaScript handler remaining alive.
-                            callback_url: data.api_url + "/razorpay-callback",
-                            redirect: true,
-                            // Keep the normal Razorpay methods available, including UPI QR/app flows.
-                            method: {{
-                                upi: true,
-                                netbanking: true,
-                                card: true,
-                                wallet: true
-                            }},
-                            // Successful payments are verified by /razorpay-callback on the server.
-                            modal: {{
-                                ondismiss: function() {{
-                                    document.getElementById("payment-status").innerText =
-                                        "Checkout closed. If you completed payment, click Refresh subscription access.";
-                                }}
-                            }},
-                            theme: {{color: "#059669"}}
-                        }};
-
-                        const checkout = new Razorpay(options);
-                        checkout.on("payment.failed", function(response) {{
-                            const reason = response && response.error
-                                ? (response.error.description || response.error.reason || "Payment failed")
-                                : "Payment failed";
-                            document.getElementById("payment-status").innerText =
-                                "Payment failed: " + reason + ". You can try another payment method.";
-                        }});
-                        checkout.open();
-                        </script>
-                        """,
-                        # Razorpay Checkout renders inside this component iframe.
-                        # A short iframe clips the UPI QR and the payment method panel.
-                        height=720,
-                        scrolling=True,
-                    )
-
+                    if existing and existing.get("plan_id") == plan_id and existing_age <= 45 * 60:
+                        st.info("Your secure checkout session is ready. Continue using the button below.")
+                    else:
+                        with st.spinner("Preparing your secure payment session…"):
+                            order_response = requests.post(
+                                f"{PAYMENT_API_BASE_URL}/create-order",
+                                json={"plan_id": plan_id},
+                                headers=headers,
+                                timeout=25,
+                            )
+                        if not order_response.ok:
+                            try:
+                                detail = order_response.json().get("detail", order_response.text)
+                            except ValueError:
+                                detail = order_response.text
+                            raise RuntimeError(f"Payment service could not create the order: {detail}")
+                        order = order_response.json()
+                        checkout_url = order.get("checkout_url")
+                        if not checkout_url:
+                            raise RuntimeError("Payment service did not return a secure checkout link.")
+                        st.session_state[pending_key] = {
+                            "plan_id": plan_id,
+                            "plan_name": plan_name,
+                            "checkout_url": checkout_url,
+                            "created_at": datetime.now(IST).timestamp(),
+                        }
+                except requests.Timeout:
+                    st.error("The payment service took too long to respond. No payment has been taken. Please try again.")
                 except requests.RequestException as exc:
-                    st.error(f"Could not create payment order: {exc}")
+                    st.error(f"Could not create the payment order: {exc}")
                 except Exception as exc:
-                    st.error(f"Payment could not be started: {exc}")
+                    st.error(str(exc))
 
-    if st.button(
-        "Refresh subscription access",
-        key=f"refresh_subscription_{module_key}",
-        use_container_width=True,
-    ):
+            pending = st.session_state.get(pending_key)
+            if pending and pending.get("plan_id") == plan_id and pending.get("checkout_url"):
+                st.link_button(
+                    "Continue to secure payment",
+                    pending["checkout_url"],
+                    type="primary",
+                    use_container_width=True,
+                )
+                st.caption("Opens a dedicated full-page Razorpay checkout. Payment methods depend on your Razorpay account settings.")
+
+    st.caption("After payment, return to this app tab and select **Refresh subscription access**.")
+    if st.button("Refresh subscription access", key=f"refresh_subscription_{module_key}", use_container_width=True):
         st.rerun()
-
     return False
 
 
@@ -1346,7 +1312,11 @@ def _scan_custom_universe(
     rows: List[dict] = []
 
     for tkr, df in ohlcv_map.items():
-        if df is None or len(df) < max(lookback_days + 2, 55):
+        required_bars = max(
+            lookback_days + 2,
+            200 if above_sma200 else (50 if above_sma50 else 20),
+        )
+        if df is None or len(df) < required_bars:
             continue
         close = df["Close"]
         last_close = float(close.iloc[-1])
@@ -1367,9 +1337,9 @@ def _scan_custom_universe(
             continue
         if max_return_pct is not None and win_ret_pct > max_return_pct:
             continue
-        if above_sma50 and np.isfinite(sma50) and last_close < sma50:
+        if above_sma50 and (not np.isfinite(sma50) or last_close < sma50):
             continue
-        if above_sma200 and np.isfinite(sma200) and last_close < sma200:
+        if above_sma200 and (not np.isfinite(sma200) or last_close < sma200):
             continue
 
         trend_tag = (
@@ -1437,23 +1407,23 @@ def render_paid_fno_and_index_tab() -> None:
 
     period_map = {"1d": "1y", "30m": "30d", "5m": "5d"}
     if st.button("Scan Paid FnO Stocks & Index", type="primary", key="btn_paid_fno_scan"):
-        with st.spinner("Scanning NSE indices and F&O stocks..."):
-            idx_df = _scan_custom_universe(
-                tuple(INDEX_TICKERS),
-                interval="1d",
-                period="1y",
-                lookback_days=lookback,
-                source_tag="paid_index_universe",
-            )
-            fno_df = _scan_custom_universe(
-                tuple(DEFAULT_FNO_TICKERS[:fno_count]),
-                interval=tf_choice,
-                period=period_map[tf_choice],
-                lookback_days=lookback,
-                source_tag="paid_fno_universe",
-            )
-        st.session_state["paid_fno_idx_df"] = idx_df
-        st.session_state["paid_fno_stocks_df"] = fno_df
+        try:
+            with st.spinner("Scanning NSE indices and F&O stocks…"):
+                idx_df = _scan_custom_universe(
+                    tuple(INDEX_TICKERS), interval="1d", period="1y",
+                    lookback_days=lookback, source_tag="paid_index_universe",
+                )
+                fno_df = _scan_custom_universe(
+                    tuple(DEFAULT_FNO_TICKERS[:fno_count]), interval=tf_choice,
+                    period=period_map[tf_choice], lookback_days=lookback,
+                    source_tag="paid_fno_universe",
+                )
+            st.session_state["paid_fno_idx_df"] = idx_df
+            st.session_state["paid_fno_stocks_df"] = fno_df
+            if idx_df.empty and fno_df.empty:
+                st.warning("No market data or matching setups were returned. Please retry shortly.")
+        except Exception as exc:
+            st.error(f"F&O scanner could not complete: {exc}")
 
     idx_df = st.session_state.get("paid_fno_idx_df")
     fno_df = st.session_state.get("paid_fno_stocks_df")
@@ -1508,17 +1478,16 @@ def render_paid_swing_trading_tab() -> None:
         require_50dma = st.checkbox("Require price above 50-DMA", value=True, key="swing_req_50dma")
 
     if st.button("Scan Paid Swing Trading Stocks", type="primary", key="btn_paid_swing_scan"):
-        with st.spinner("Scanning swing trading candidates..."):
-            df = _scan_custom_universe(
-                tuple(SWING_CANDIDATE_TICKERS),
-                interval="1d",
-                period="1y",
-                lookback_days=swing_lb,
-                min_return_pct=float(min_ret),
-                above_sma50=require_50dma,
-                source_tag="paid_swing_scanner",
-            )
-        st.session_state["paid_swing_df"] = df
+        try:
+            with st.spinner("Scanning swing trading candidates…"):
+                df = _scan_custom_universe(
+                    tuple(SWING_CANDIDATE_TICKERS), interval="1d", period="1y",
+                    lookback_days=swing_lb, min_return_pct=float(min_ret),
+                    above_sma50=require_50dma, source_tag="paid_swing_scanner",
+                )
+            st.session_state["paid_swing_df"] = df
+        except Exception as exc:
+            st.error(f"Swing scanner could not complete: {exc}")
 
     df = st.session_state.get("paid_swing_df")
     if df is None:
@@ -1560,16 +1529,16 @@ def render_paid_investment_tab() -> None:
         require_200dma = st.checkbox("Require price above 200-DMA", value=True, key="inv_req_200dma")
 
     if st.button("Scan Paid Investment Stocks", type="primary", key="btn_paid_inv_scan"):
-        with st.spinner("Evaluating long-term investment candidates..."):
-            df = _scan_custom_universe(
-                tuple(INVESTMENT_CANDIDATE_TICKERS),
-                interval="1d",
-                period="1y",
-                lookback_days=inv_lb,
-                above_sma200=require_200dma,
-                source_tag="paid_investment_scanner",
-            )
-        st.session_state["paid_inv_df"] = df
+        try:
+            with st.spinner("Evaluating long-term investment candidates…"):
+                df = _scan_custom_universe(
+                    tuple(INVESTMENT_CANDIDATE_TICKERS), interval="1d", period="1y",
+                    lookback_days=inv_lb, above_sma200=require_200dma,
+                    source_tag="paid_investment_scanner",
+                )
+            st.session_state["paid_inv_df"] = df
+        except Exception as exc:
+            st.error(f"Investment scanner could not complete: {exc}")
 
     df = st.session_state.get("paid_inv_df")
     if df is None:
