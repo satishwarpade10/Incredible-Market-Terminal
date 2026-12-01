@@ -4,14 +4,17 @@ import hmac
 import hashlib
 import secrets
 import logging
+import html
 import urllib.request
 import urllib.error
+from urllib.parse import parse_qs, quote
 from datetime import datetime, timedelta, timezone
 
 import razorpay
 import firebase_admin
 from firebase_admin import credentials, auth, firestore
 from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import RedirectResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -30,6 +33,11 @@ RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 # Resend permits onboarding@resend.dev to send to the account owner's address.
 RESEND_FROM_EMAIL = os.environ.get("RESEND_FROM_EMAIL", "onboarding@resend.dev")
 PLANS = json.loads(os.environ.get("SUBSCRIPTION_PLANS_JSON", "{}"))
+PUBLIC_PAYMENT_API_URL = os.environ.get(
+    "PUBLIC_PAYMENT_API_URL", "https://imt-payment-api.onrender.com"
+).rstrip("/")
+PUBLIC_APP_URL = os.environ.get("PUBLIC_APP_URL", "https://incredmt.com").rstrip("/")
+CHECKOUT_SESSION_MINUTES = max(10, int(os.environ.get("CHECKOUT_SESSION_MINUTES", "45")))
 
 if not all([
     FIREBASE_SERVICE_ACCOUNT_JSON,
@@ -303,64 +311,316 @@ def create_order(data: OrderRequest, authorization: str = Header(None)):
     plan = PLANS.get(data.plan_id)
     if not plan:
         raise HTTPException(status_code=400, detail="Invalid plan")
-    amount = int(plan["amount"])
-    if amount <= 0 or int(plan["duration_days"]) <= 0:
-        raise HTTPException(status_code=400, detail="Invalid plan settings")
+    try:
+        amount = int(plan["amount"])
+        duration_days = int(plan["duration_days"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=500, detail="Plan configuration is invalid")
+    if amount <= 0 or duration_days <= 0:
+        raise HTTPException(status_code=500, detail="Plan amount or duration is invalid")
+
+    receipt = f"imt_{user['uid'][:10]}_{int(datetime.now(timezone.utc).timestamp())}_{secrets.token_hex(3)}"
     order = razorpay_client.order.create({
         "amount": amount,
         "currency": "INR",
-        "receipt": f"imt_{user['uid'][:12]}_{int(datetime.now().timestamp())}",
+        "receipt": receipt,
         "notes": {"firebase_uid": user["uid"], "plan_id": data.plan_id},
     })
+    checkout_token = secrets.token_urlsafe(32)
+    checkout_token_hash = hashlib.sha256(checkout_token.encode("utf-8")).hexdigest()
+    checkout_expires_at = datetime.now(timezone.utc) + timedelta(minutes=CHECKOUT_SESSION_MINUTES)
     db.collection("payment_orders").document(order["id"]).set({
         "uid": user["uid"],
         "plan_id": data.plan_id,
+        "plan_name": str(plan.get("name", data.plan_id)),
         "amount": amount,
+        "currency": "INR",
+        "duration_days": duration_days,
         "status": "created",
+        "checkout_token_hash": checkout_token_hash,
+        "checkout_expires_at": checkout_expires_at,
         "created_at": firestore.SERVER_TIMESTAMP,
     })
-    return {"order_id": order["id"], "amount": amount, "currency": "INR", "key_id": RAZORPAY_KEY_ID}
+    checkout_url = (
+        f"{PUBLIC_PAYMENT_API_URL}/checkout/{quote(order['id'], safe='')}"
+        f"?token={quote(checkout_token, safe='')}"
+    )
+    return {"order_id": order["id"], "amount": amount, "currency": "INR", "key_id": RAZORPAY_KEY_ID, "checkout_url": checkout_url}
 
-# ---------- Verify payment ----------
 
 def activate_subscription(order_id, payment_id):
+    """Atomically activate a plan once per paid Razorpay order."""
+    transaction = db.transaction()
     order_ref = db.collection("payment_orders").document(order_id)
+
+    @firestore.transactional
+    def _activate(txn):
+        order_doc = order_ref.get(transaction=txn)
+        if not order_doc.exists:
+            raise HTTPException(status_code=404, detail="Payment order not found")
+        order_data = order_doc.to_dict() or {}
+        if order_data.get("status") == "paid":
+            return {"activated": False, "already_paid": True}
+
+        uid = order_data.get("uid")
+        if not uid:
+            raise HTTPException(status_code=400, detail="Payment order has no associated user")
+        plan_id = order_data.get("plan_id")
+        plan = PLANS.get(plan_id)
+        if not plan:
+            raise HTTPException(status_code=400, detail="Plan configuration missing")
+        if plan_id.startswith("fno_"):
+            module_key = "fno_index"
+        elif plan_id.startswith("swing_"):
+            module_key = "swing"
+        elif plan_id.startswith("investment_"):
+            module_key = "investment"
+        else:
+            raise HTTPException(status_code=400, detail="Unknown subscription plan")
+
+        duration_days = int(plan.get("duration_days", 0))
+        if duration_days <= 0:
+            raise HTTPException(status_code=500, detail="Plan duration is invalid")
+        user_ref = db.collection("users").document(uid)
+        user_doc = user_ref.get(transaction=txn)
+        existing = user_doc.to_dict() if user_doc.exists else {}
+        subscriptions = (existing or {}).get("subscriptions", {}) or {}
+        current = subscriptions.get(module_key, {}) or {}
+        old_expiry = current.get("expires_at")
+        now = datetime.now(timezone.utc)
+        start_at = old_expiry if old_expiry and old_expiry > now else now
+        expiry = start_at + timedelta(days=duration_days)
+        subscriptions[module_key] = {
+            "status": "active", "plan_id": plan_id,
+            "expires_at": expiry, "last_payment_id": payment_id,
+        }
+        txn.set(user_ref, {"subscriptions": subscriptions, "last_payment_id": payment_id}, merge=True)
+        txn.update(order_ref, {
+            "status": "paid", "payment_id": payment_id,
+            "paid_at": firestore.SERVER_TIMESTAMP,
+            "activated_module": module_key, "expires_at": expiry,
+        })
+        return {"activated": True, "already_paid": False, "module": module_key, "expires_at": expiry}
+
+    return _activate(transaction)
+
+
+@app.get("/checkout/{order_id}", response_class=HTMLResponse)
+def hosted_checkout(order_id: str, token: str):
+    """Render Razorpay Checkout as a full-page, top-level browser experience."""
+    order_doc = db.collection("payment_orders").document(order_id).get()
+    if not order_doc.exists:
+        raise HTTPException(status_code=404, detail="Checkout session not found")
+    order_data = order_doc.to_dict() or {}
+    supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    stored_hash = order_data.get("checkout_token_hash", "")
+    if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
+        raise HTTPException(status_code=403, detail="Checkout link is invalid or expired")
+
+    if order_data.get("status") == "paid":
+        return HTMLResponse(f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payment complete</title></head>
+        <body style="margin:0;background:#f4f7fb;font-family:Inter,Arial,sans-serif;color:#142033;display:grid;place-items:center;min-height:100vh;padding:24px;box-sizing:border-box">
+        <main style="max-width:480px;background:white;border:1px solid #e2e8f0;border-radius:22px;padding:32px;text-align:center;box-shadow:0 16px 50px rgba(15,23,42,.08)">
+        <div style="font-size:42px;color:#059669">✓</div><h1 style="margin:12px 0">Payment already confirmed</h1><p>Your subscription has already been activated.</p>
+        <a style="display:inline-block;background:#047857;color:white;padding:14px 22px;border-radius:12px;text-decoration:none;font-weight:700" href="{html.escape(PUBLIC_APP_URL, quote=True)}">Return to Incredible Market Terminal</a></main></body></html>""")
+
+    checkout_expiry = order_data.get("checkout_expires_at")
+    if checkout_expiry and checkout_expiry <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=410, detail="This secure checkout link has expired. Return to the app and create a new checkout.")
+
+    plan = PLANS.get(order_data.get("plan_id"), {})
+    plan_name = str(order_data.get("plan_name") or plan.get("name") or "Scanner subscription")
+    amount = int(order_data.get("amount", 0))
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="Invalid checkout amount")
+    amount_display = f"₹{amount / 100:,.2f}"
+    config = {
+        "key": RAZORPAY_KEY_ID,
+        "amount": amount,
+        "currency": order_data.get("currency", "INR"),
+        "name": "Incredible Market Terminal",
+        "description": plan_name,
+        "order_id": order_id,
+        "verify_url": f"{PUBLIC_PAYMENT_API_URL}/verify-payment-checkout",
+        "status_url": f"{PUBLIC_PAYMENT_API_URL}/checkout-status/{quote(order_id, safe='')}?token={quote(token, safe='')}",
+        "return_url": PUBLIC_APP_URL,
+        "amount_display": amount_display,
+        "plan_name": plan_name,
+    }
+    config_json = json.dumps(config, ensure_ascii=False).replace("</", "<\\/")
+
+    page = r'''<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1728"><title>Secure Checkout | Incredible Market Terminal</title>
+<style>
+:root{color-scheme:light;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 10% 0%,#e6f4ef 0,transparent 32%),#f3f6fb;color:#122033}
+.shell{max-width:980px;margin:0 auto;padding:34px 22px 50px}.brand{display:flex;align-items:center;gap:12px;margin-bottom:30px}.logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#0f766e,#10b981);display:grid;place-items:center;color:white;font-weight:900;font-size:18px;box-shadow:0 8px 20px #0f766e33}.brand-name{font-weight:800;letter-spacing:-.3px}.brand-sub{font-size:12px;color:#718096;margin-top:2px}
+.layout{display:grid;grid-template-columns:1.1fr .9fr;gap:22px;align-items:start}.panel{background:white;border:1px solid #e2e8f0;border-radius:22px;box-shadow:0 16px 45px rgba(15,23,42,.07);overflow:hidden}.intro{padding:30px}.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:1.4px;color:#0f8a70;font-weight:800}.intro h1{font-size:30px;line-height:1.15;letter-spacing:-1px;margin:12px 0}.intro p{color:#64748b;line-height:1.65;margin:0}.features{display:grid;gap:15px;margin-top:28px}.feature{display:flex;gap:12px;align-items:flex-start;color:#475569;font-size:14px}.tick{width:24px;height:24px;flex:none;border-radius:50%;background:#e7f7f1;color:#047857;display:grid;place-items:center;font-weight:800}.summary{padding:26px}.summary h2{font-size:17px;margin:0 0 20px}.plan{border:1px solid #e5eaf0;background:#f8fafc;border-radius:15px;padding:17px}.plan-label{font-size:13px;color:#64748b}.plan-name{font-weight:750;margin-top:5px}.price{font-size:30px;font-weight:850;letter-spacing:-.8px;color:#047857;margin-top:10px}.price small{font-size:13px;font-weight:600;color:#64748b;letter-spacing:0}.rule{height:1px;background:#edf1f5;margin:20px 0}.total{display:flex;justify-content:space-between;font-weight:700}.secure{font-size:12px;color:#718096;line-height:1.6;margin-top:18px}.paybtn{width:100%;border:0;border-radius:13px;padding:16px 18px;background:linear-gradient(135deg,#047857,#059669);color:white;font-size:16px;font-weight:800;cursor:pointer;box-shadow:0 8px 20px #05966933}.paybtn:disabled{opacity:.6;cursor:wait}.status{display:none;margin-top:14px;border-radius:12px;padding:13px 14px;font-size:13px;line-height:1.5}.status.show{display:block}.status.info{background:#eff6ff;color:#1d4ed8}.status.error{background:#fff1f2;color:#be123c}.status.success{background:#ecfdf5;color:#047857}.back{display:inline-block;margin-top:18px;color:#475569;text-decoration:none;font-size:13px;font-weight:650}.footer{text-align:center;color:#94a3b8;font-size:12px;margin-top:25px}
+@media(max-width:720px){.shell{padding:20px 14px 34px}.brand{margin-bottom:20px}.layout{grid-template-columns:1fr;gap:15px}.intro{padding:23px}.intro h1{font-size:26px}.summary{padding:22px}.features{margin-top:20px}}
+</style></head>
+<body><div class="shell"><header class="brand"><div class="logo">IM</div><div><div class="brand-name">Incredible Market Terminal</div><div class="brand-sub">Secure subscription checkout</div></div></header>
+<div class="layout"><section class="panel intro"><div class="eyebrow">Secure payment</div><h1>Complete your subscription</h1><p>You are one step away from unlocking your scanner. Payments are securely processed by Razorpay. Your access is enabled only after payment verification.</p>
+<div class="features"><div class="feature"><span class="tick">✓</span><span>Secure payment processing by Razorpay</span></div><div class="feature"><span class="tick">✓</span><span>UPI, Net Banking, cards and other methods available when enabled on your Razorpay account</span></div><div class="feature"><span class="tick">✓</span><span>Subscription access is activated after server-side payment verification</span></div></div></section>
+<section class="panel summary"><h2>Order summary</h2><div class="plan"><div class="plan-label">Selected subscription</div><div class="plan-name" id="plan-name"></div><div class="price" id="price"></div></div><div class="rule"></div><div class="total"><span>Total payable</span><span id="total"></span></div><p class="secure">🔒 Your payment details are handled by Razorpay. Do not close this page while payment confirmation is in progress.</p>
+<button class="paybtn" id="pay-button" type="button">Pay securely with Razorpay</button><button class="paybtn" id="check-button" type="button" style="margin-top:10px;background:#eef5f3;color:#047857;box-shadow:none;border:1px solid #d7e9e2;font-size:14px;padding:13px">Check payment status</button><div id="status" class="status info" aria-live="polite"></div><a class="back" href="__RETURN_URL__">← Return to Incredible Market Terminal</a></section></div>
+<div class="footer">Incredible Market Terminal · Secure checkout</div></div>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+const cfg = __CONFIG_JSON__;
+const statusBox = document.getElementById('status');
+const payButton = document.getElementById('pay-button');
+const checkButton = document.getElementById('check-button');
+let paymentResponseReceived = false;
+document.getElementById('plan-name').textContent = cfg.plan_name;
+document.getElementById('price').innerHTML = cfg.amount_display + ' <small>INR</small>';
+document.getElementById('total').textContent = cfg.amount_display;
+function showStatus(message, kind){statusBox.textContent=message;statusBox.className='status show '+kind;}
+function paymentConfirmed(){
+  showStatus('Payment confirmed and your subscription has been activated. Switch back to your original Incredible Market Terminal tab and tap “Refresh subscription access”.','success');
+  payButton.disabled=true;payButton.textContent='Payment successful';checkButton.disabled=true;
+}
+async function checkPaymentStatus(){
+  checkButton.disabled=true;checkButton.textContent='Checking…';
+  try{
+    const response=await fetch(cfg.status_url,{method:'GET',cache:'no-store'});
+    const body=await response.json().catch(()=>({}));
+    if(!response.ok)throw new Error(body.detail||('Status check failed (HTTP '+response.status+')'));
+    if(body.status==='paid'){paymentConfirmed();return;}
+    if(body.status==='expired'){showStatus('This checkout link has expired. Return to the app and create a new checkout. If you already paid, do not pay again until support checks it.','error');return;}
+    showStatus('Payment is not confirmed yet. If you just completed payment, wait a few seconds and check again. Do not pay again while the status is pending.','info');
+  }catch(error){
+    showStatus('Could not check payment status: '+error.message+'. Please retry the status check.','error');
+  }finally{
+    if(!statusBox.classList.contains('success')){
+      checkButton.disabled=false;
+      checkButton.textContent='Check payment status';
+    }
+  }
+}
+async function verifyPayment(response){
+  paymentResponseReceived=true;payButton.disabled=true;payButton.textContent='Verifying payment…';
+  showStatus('Payment received. Verifying securely and activating your subscription…','info');
+  try{
+    const result=await fetch(cfg.verify_url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({razorpay_order_id:response.razorpay_order_id,razorpay_payment_id:response.razorpay_payment_id,razorpay_signature:response.razorpay_signature})});
+    const body=await result.json().catch(()=>({}));
+    if(!result.ok)throw new Error(body.detail||('Verification failed (HTTP '+result.status+')'));
+    paymentConfirmed();
+  }catch(error){
+    showStatus('Payment may have been received, but confirmation is still pending. Do not pay again. Use “Check payment status” again shortly. '+error.message,'error');
+    checkButton.disabled=false;
+  }
+}
+payButton.addEventListener('click', function(){
+  if(typeof Razorpay === 'undefined'){showStatus('Secure checkout could not load. Check your internet connection and reload this page.', 'error');return;}
+  payButton.disabled=true;payButton.textContent='Opening secure checkout…';
+  const options={
+    key:cfg.key,amount:cfg.amount,currency:cfg.currency,name:cfg.name,
+    description:cfg.description,order_id:cfg.order_id,
+    handler:verifyPayment,
+    modal:{ondismiss:function(){
+      if(!paymentResponseReceived){payButton.disabled=false;payButton.textContent='Pay securely with Razorpay';}
+      showStatus('Checkout was closed. If you completed a payment, use “Check payment status” before trying again.','info');
+    }},
+    theme:{color:'#047857'},
+    retry:{enabled:true}
+  };
+  const checkout=new Razorpay(options);
+  checkout.on('payment.failed',function(response){
+    const err=response&&response.error?response.error:{};
+    paymentResponseReceived=false;payButton.disabled=false;payButton.textContent='Try payment again';
+    showStatus('Payment was not completed: '+(err.description||err.reason||'Please choose another available payment method.'),'error');
+  });
+  checkout.open();
+});
+checkButton.addEventListener('click',checkPaymentStatus);
+document.addEventListener('visibilitychange',function(){if(!document.hidden){checkPaymentStatus();}});
+</script></body></html>'''
+    page = page.replace("__CONFIG_JSON__", config_json)
+    page = page.replace("__RETURN_URL__", html.escape(PUBLIC_APP_URL, quote=True))
+    return HTMLResponse(page)
+
+
+@app.get("/checkout-status/{order_id}")
+def checkout_status(order_id: str, token: str):
+    """Expose only payment state to the holder of the secure checkout link."""
+    order_doc = db.collection("payment_orders").document(order_id).get()
+    if not order_doc.exists:
+        raise HTTPException(status_code=404, detail="Checkout session not found")
+    order_data = order_doc.to_dict() or {}
+    supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    stored_hash = order_data.get("checkout_token_hash", "")
+    if not stored_hash or not hmac.compare_digest(stored_hash, supplied_hash):
+        raise HTTPException(status_code=403, detail="Checkout session is invalid.")
+    if order_data.get("status") == "paid":
+        return {"status": "paid", "module": order_data.get("activated_module")}
+    expiry = order_data.get("checkout_expires_at")
+    if expiry and expiry <= datetime.now(timezone.utc):
+        return {"status": "expired"}
+    return {"status": order_data.get("status", "pending")}
+
+
+@app.post("/verify-payment-checkout")
+def verify_payment_checkout(data: PaymentVerification):
+    """Verify a Razorpay Checkout handler response without exposing Firebase tokens."""
+    order_ref = db.collection("payment_orders").document(data.razorpay_order_id)
     order_doc = order_ref.get()
     if not order_doc.exists:
-        raise HTTPException(status_code=404, detail="Order not found")
-    order_data = order_doc.to_dict()
-    if order_data.get("status") == "paid":
-        return
-    plan_id = order_data["plan_id"]
-    plan = PLANS.get(plan_id)
-    if not plan:
-        raise HTTPException(status_code=400, detail="Plan configuration missing")
-    if plan_id.startswith("fno_"):
-        module_key = "fno_index"
-    elif plan_id.startswith("swing_"):
-        module_key = "swing"
-    elif plan_id.startswith("investment_"):
-        module_key = "investment"
-    else:
-        raise HTTPException(status_code=400, detail="Unknown subscription plan")
+        raise HTTPException(status_code=404, detail="Payment order not found")
+    order_data = order_doc.to_dict() or {}
 
-    now = datetime.now(timezone.utc)
-    user_ref = db.collection("users").document(order_data["uid"])
-    user_doc = user_ref.get()
-    existing = user_doc.to_dict() if user_doc.exists else {}
-    subscriptions = existing.get("subscriptions", {}) or {}
-    current = subscriptions.get(module_key, {}) or {}
-    old_expiry = current.get("expires_at")
-    start = old_expiry if old_expiry and old_expiry > now else now
-    expiry = start + timedelta(days=int(plan["duration_days"]))
-    subscriptions[module_key] = {
-        "status": "active",
-        "plan_id": plan_id,
-        "expires_at": expiry,
-        "last_payment_id": payment_id,
-    }
-    user_ref.set({"subscriptions": subscriptions, "last_payment_id": payment_id}, merge=True)
-    order_ref.update({"status": "paid", "payment_id": payment_id, "paid_at": firestore.SERVER_TIMESTAMP})
+    expected = hmac.new(
+        RAZORPAY_KEY_SECRET.encode("utf-8"),
+        f"{data.razorpay_order_id}|{data.razorpay_payment_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected, data.razorpay_signature):
+        raise HTTPException(status_code=400, detail="Payment signature could not be verified")
+
+    if order_data.get("status") == "paid":
+        if order_data.get("payment_id") != data.razorpay_payment_id:
+            raise HTTPException(status_code=409, detail="This order has already been paid with a different payment.")
+        return {"success": True, "message": "Subscription is already active", "already_activated": True}
+
+    if not order_data.get("uid") or not order_data.get("plan_id"):
+        raise HTTPException(status_code=400, detail="Payment order is missing subscription details")
+
+    payment = razorpay_client.payment.fetch(data.razorpay_payment_id)
+    if payment.get("order_id") != data.razorpay_order_id:
+        raise HTTPException(status_code=400, detail="Payment does not belong to this order")
+    if int(payment.get("amount", 0)) != int(order_data.get("amount", 0)):
+        raise HTTPException(status_code=400, detail="Payment amount does not match the order")
+    if payment.get("currency") != order_data.get("currency", "INR"):
+        raise HTTPException(status_code=400, detail="Payment currency does not match the order")
+
+    if payment.get("status") == "authorized":
+        try:
+            payment = razorpay_client.payment.capture(
+                data.razorpay_payment_id,
+                {"amount": int(order_data["amount"]), "currency": order_data.get("currency", "INR")},
+            )
+        except Exception as exc:
+            logger.exception("Capture failed for order %s", data.razorpay_order_id)
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is authorised but capture is still pending. Do not pay again; contact support.",
+            ) from exc
+
+    if payment.get("status") != "captured":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Payment is not captured yet (status: {payment.get('status', 'unknown')}). Do not retry payment until status is checked.",
+        )
+
+    activation = activate_subscription(data.razorpay_order_id, data.razorpay_payment_id)
+    logger.info(
+        "Checkout verification complete: order=%s plan=%s activated=%s",
+        data.razorpay_order_id,
+        order_data.get("plan_id"),
+        activation.get("activated", False),
+    )
+    return {"success": True, "message": "Payment verified and subscription active", "already_activated": not activation.get("activated", False)}
 
 
 @app.post("/verify-payment")
@@ -414,14 +674,15 @@ def verify_payment(data: PaymentVerification, authorization: str = Header(None))
             detail=f"Payment is not captured (current status: {payment.get('status', 'unknown')}).",
         )
 
-    activate_subscription(data.razorpay_order_id, data.razorpay_payment_id)
-    return {"success": True, "message": "Subscription activated"}
+    activation = activate_subscription(data.razorpay_order_id, data.razorpay_payment_id)
+    return {"success": True, "message": "Subscription active", "already_activated": not activation.get("activated", False)}
 
 
 # ---------- Razorpay browser callback (mobile-safe redirect flow) ----------
 
 @app.post("/razorpay-callback")
 async def razorpay_callback(request: Request):
+    logger.info("Razorpay browser callback received")
     """
     Razorpay posts payment_id, order_id and signature here after successful
     authorisation. The order record ties the payment to the Firebase user.
@@ -502,7 +763,7 @@ async def razorpay_callback(request: Request):
             order_data.get("plan_id"),
         )
         return RedirectResponse(
-            url="https://incredmt.com/?payment=success",
+            url=f"{PUBLIC_APP_URL}/?payment=success",
             status_code=303,
         )
 
@@ -521,21 +782,47 @@ async def razorpay_callback(request: Request):
 @app.post("/razorpay-webhook")
 async def razorpay_webhook(request: Request):
     body = await request.body()
+    logger.info("Razorpay webhook received; payload_bytes=%s", len(body))
     signature = request.headers.get("X-Razorpay-Signature", "")
     expected = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, signature):
         raise HTTPException(status_code=400, detail="Invalid webhook signature")
-    event = json.loads(body)
+    try:
+        event = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON")
     if event.get("event") == "payment.captured":
-        payment = event["payload"]["payment"]["entity"]
+        payment = event.get("payload", {}).get("payment", {}).get("entity", {})
         order_id = payment.get("order_id")
-        if order_id:
-            order_ref = db.collection("payment_orders").document(order_id)
-            order_doc = order_ref.get()
-            if order_doc.exists:
-                order_data = order_doc.to_dict()
-                if int(payment.get("amount", 0)) == int(order_data["amount"]) and order_data.get("status") != "paid":
-                    activate_subscription(order_id, payment["id"])
+        if not order_id:
+            logger.warning("payment.captured webhook had no order_id")
+            return {"received": True, "activated": False}
+
+        order_ref = db.collection("payment_orders").document(order_id)
+        order_doc = order_ref.get()
+        if not order_doc.exists:
+            logger.warning("payment.captured webhook order not found: %s", order_id)
+            raise HTTPException(status_code=404, detail="Payment order not found")
+
+        order_data = order_doc.to_dict() or {}
+        if order_data.get("status") == "paid":
+            logger.info("Webhook duplicate ignored; order already paid: %s", order_id)
+            return {"received": True, "activated": True, "duplicate": True}
+
+        if payment.get("status") != "captured":
+            logger.warning("Webhook payment status not captured for order %s", order_id)
+            return {"received": True, "activated": False}
+        if payment.get("currency") != "INR":
+            raise HTTPException(status_code=400, detail="Payment currency mismatch")
+        if int(payment.get("amount", 0)) != int(order_data.get("amount", 0)):
+            raise HTTPException(status_code=400, detail="Payment amount mismatch")
+
+        activate_subscription(order_id, payment["id"])
+        logger.info(
+            "Webhook activated subscription: order=%s plan=%s",
+            order_id,
+            order_data.get("plan_id"),
+        )
     return {"received": True}
 
 # ---------- Subscriber status ----------
