@@ -1156,13 +1156,28 @@ def _render_subscription_gate(
             headers=headers,
             timeout=20,
         )
+
+        if status_response.status_code == 401:
+            st.warning(
+                "Your secure login token has expired. The login panel is refreshing "
+                "your Firebase session. Please wait a moment, then click below."
+            )
+            if st.button(
+                "Retry secure login",
+                key=f"retry_firebase_session_{module_key}",
+                use_container_width=True,
+            ):
+                st.rerun()
+            return False
+
         status_response.raise_for_status()
-        status_data = status_response.json()
+        try:
+            status_data = status_response.json()
+        except ValueError:
+            st.error("The payment server returned an unreadable subscription response.")
+            return False
 
-        subscription = status_data.get("subscriptions", {}).get(
-            module_key, {}
-        )
-
+        subscription = (status_data.get("subscriptions") or {}).get(module_key, {})
         if subscription.get("active"):
             st.success("Your subscription is active.")
             expiry = subscription.get("expires_at")
@@ -1170,9 +1185,13 @@ def _render_subscription_gate(
                 st.caption(f"Subscription expiry: {expiry}")
             return True
 
+    except requests.Timeout:
+        st.error("Subscription check timed out. Please try again.")
+        return False
     except requests.RequestException as exc:
         st.error(f"Could not check subscription status: {exc}")
         return False
+
 
     st.warning("An active subscription is required for this scanner.")
 
