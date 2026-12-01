@@ -417,6 +417,105 @@ def verify_payment(data: PaymentVerification, authorization: str = Header(None))
     activate_subscription(data.razorpay_order_id, data.razorpay_payment_id)
     return {"success": True, "message": "Subscription activated"}
 
+
+# ---------- Razorpay browser callback (mobile-safe redirect flow) ----------
+
+@app.post("/razorpay-callback")
+async def razorpay_callback(request: Request):
+    """
+    Razorpay posts payment_id, order_id and signature here after successful
+    authorisation. The order record ties the payment to the Firebase user.
+    Signature + Razorpay API status are verified before subscription activation.
+    """
+    try:
+        raw_body = await request.body()
+        fields = parse_qs(raw_body.decode("utf-8"), keep_blank_values=True)
+
+        def field_value(name: str):
+            values = fields.get(name) or []
+            return values[0] if values else None
+
+        payment_id = field_value("razorpay_payment_id")
+        order_id = field_value("razorpay_order_id")
+        signature = field_value("razorpay_signature")
+
+        if not all([payment_id, order_id, signature]):
+            error_description = field_value("error[description]") or "Payment was not completed."
+            logger.warning("Razorpay callback returned without successful payment fields: %s", error_description)
+            return HTMLResponse(
+                "<h2>Payment not completed</h2><p>" +
+                error_description.replace("<", "&lt;").replace(">", "&gt;") +
+                "</p><p>Return to Incredible Market Terminal and try again if no amount was charged.</p>",
+                status_code=400,
+            )
+
+        order_ref = db.collection("payment_orders").document(order_id)
+        order_doc = order_ref.get()
+        if not order_doc.exists:
+            raise HTTPException(status_code=404, detail="Payment order not found")
+        order_data = order_doc.to_dict()
+
+        expected_signature = hmac.new(
+            RAZORPAY_KEY_SECRET.encode(),
+            f"{order_id}|{payment_id}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected_signature, signature):
+            raise HTTPException(status_code=400, detail="Invalid Razorpay payment signature")
+
+        # Idempotent handling: a webhook or earlier callback may already have
+        # activated this order.
+        if order_data.get("status") != "paid":
+            payment = razorpay_client.payment.fetch(payment_id)
+
+            if payment.get("order_id") != order_id:
+                raise HTTPException(status_code=400, detail="Payment/order mismatch")
+            if int(payment.get("amount", 0)) != int(order_data.get("amount", 0)):
+                raise HTTPException(status_code=400, detail="Payment amount mismatch")
+            if payment.get("currency") != "INR":
+                raise HTTPException(status_code=400, detail="Payment currency mismatch")
+
+            if payment.get("status") == "authorized":
+                try:
+                    payment = razorpay_client.payment.capture(
+                        payment_id,
+                        {"amount": int(order_data["amount"]), "currency": "INR"},
+                    )
+                except Exception as exc:
+                    logger.exception("Capture failed in Razorpay callback for order %s", order_id)
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Payment is authorised but capture is pending. Please do not pay again; contact support.",
+                    ) from exc
+
+            if payment.get("status") != "captured":
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Payment not captured (status: {payment.get('status', 'unknown')})",
+                )
+
+            activate_subscription(order_id, payment_id)
+
+        logger.info(
+            "Razorpay callback verified and subscription activated: order=%s plan=%s",
+            order_id,
+            order_data.get("plan_id"),
+        )
+        return RedirectResponse(
+            url="https://incredmt.com/?payment=success",
+            status_code=303,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Unexpected error in Razorpay callback")
+        return HTMLResponse(
+            "<h2>Payment received, but subscription verification needs attention.</h2>"
+            "<p>Please do not pay again. Return to Incredible Market Terminal and contact support with your Razorpay payment ID.</p>",
+            status_code=500,
+        )
+
 # ---------- Razorpay webhook ----------
 
 @app.post("/razorpay-webhook")
