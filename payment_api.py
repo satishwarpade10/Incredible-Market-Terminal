@@ -381,12 +381,39 @@ def verify_payment(data: PaymentVerification, authorization: str = Header(None))
     if not hmac.compare_digest(expected, data.razorpay_signature):
         raise HTTPException(status_code=400, detail="Invalid payment signature")
     payment = razorpay_client.payment.fetch(data.razorpay_payment_id)
-    if payment.get("status") != "captured":
-        raise HTTPException(status_code=400, detail="Payment not captured")
+
+    # Validate the payment against the stored order before attempting capture.
     if payment.get("order_id") != data.razorpay_order_id:
         raise HTTPException(status_code=400, detail="Order mismatch")
     if int(payment.get("amount", 0)) != int(order_data["amount"]):
         raise HTTPException(status_code=400, detail="Amount mismatch")
+    if payment.get("currency") != "INR":
+        raise HTTPException(status_code=400, detail="Payment currency mismatch")
+
+    # Some Razorpay accounts are configured for manual capture. In that case,
+    # a successful UPI/netbanking authorization is not yet a captured payment.
+    if payment.get("status") == "authorized":
+        try:
+            payment = razorpay_client.payment.capture(
+                data.razorpay_payment_id,
+                {
+                    "amount": int(order_data["amount"]),
+                    "currency": "INR",
+                },
+            )
+        except Exception as exc:
+            logger.exception("Razorpay payment capture failed for order %s", data.razorpay_order_id)
+            raise HTTPException(
+                status_code=409,
+                detail="Payment is authorized but could not be captured yet. Please do not pay again; contact support with your payment ID.",
+            ) from exc
+
+    if payment.get("status") != "captured":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Payment is not captured (current status: {payment.get('status', 'unknown')}).",
+        )
+
     activate_subscription(data.razorpay_order_id, data.razorpay_payment_id)
     return {"success": True, "message": "Subscription activated"}
 
@@ -458,10 +485,17 @@ def get_stock_list(authorization: str = Header(None)):
     if not user_doc.exists:
         raise HTTPException(status_code=403, detail="Active subscription required")
     user_data = user_doc.to_dict()
-    expiry = user_data.get("subscription_expiry")
-    if user_data.get("subscription_status") != "active" or not expiry or expiry <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=403, detail="Subscription expired")
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = datetime.now(timezone.utc)
+    subscriptions = user_data.get("subscriptions", {}) or {}
+    has_active_subscription = any(
+        (sub or {}).get("status") == "active"
+        and (sub or {}).get("expires_at") is not None
+        and (sub or {}).get("expires_at") > now
+        for sub in subscriptions.values()
+    )
+    if not has_active_subscription:
+        raise HTTPException(status_code=403, detail="Active subscription required")
+    today = now.strftime("%Y-%m-%d")
     stock_doc = db.collection("daily_stock_lists").document(today).get()
     if not stock_doc.exists:
         return {"stocks": []}
