@@ -1275,6 +1275,13 @@ def _render_subscription_gate(
                             name: "Incredible Market Terminal",
                             description: data.plan_name,
                             order_id: data.order_id,
+                            // Keep the normal Razorpay methods available, including UPI QR/app flows.
+                            method: {{
+                                upi: true,
+                                netbanking: true,
+                                card: true,
+                                wallet: true
+                            }},
                             handler: async function(response) {{
                                 document.getElementById("payment-status").innerText =
                                     "Verifying payment securely...";
@@ -1296,14 +1303,14 @@ def _render_subscription_gate(
                                         }}
                                     );
 
-                                    const body = await result.json();
+                                    const body = await result.json().catch(() => ({{}}));
 
                                     if (!result.ok) {{
-                                        throw new Error(body.detail || "Verification failed");
+                                        throw new Error(body.detail || ("Verification failed (HTTP " + result.status + ")"));
                                     }}
 
                                     document.getElementById("payment-status").innerText =
-                                        "Payment verified! Return to the app and refresh access.";
+                                        "Payment verified and subscription activated. Return to the app and click Refresh subscription access.";
                                 }} catch (error) {{
                                     document.getElementById("payment-status").innerText =
                                         "Verification error: " + error.message;
@@ -1312,17 +1319,27 @@ def _render_subscription_gate(
                             modal: {{
                                 ondismiss: function() {{
                                     document.getElementById("payment-status").innerText =
-                                        "Checkout closed. You can try again.";
+                                        "Checkout closed. If you completed payment, click Refresh subscription access.";
                                 }}
                             }},
                             theme: {{color: "#059669"}}
                         }};
 
                         const checkout = new Razorpay(options);
+                        checkout.on("payment.failed", function(response) {{
+                            const reason = response && response.error
+                                ? (response.error.description || response.error.reason || "Payment failed")
+                                : "Payment failed";
+                            document.getElementById("payment-status").innerText =
+                                "Payment failed: " + reason + ". You can try another payment method.";
+                        }});
                         checkout.open();
                         </script>
                         """,
-                        height=160,
+                        # Razorpay Checkout renders inside this component iframe.
+                        # A short iframe clips the UPI QR and the payment method panel.
+                        height=720,
+                        scrolling=True,
                     )
 
                 except requests.RequestException as exc:
