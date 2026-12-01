@@ -103,6 +103,32 @@ export default function(component) {
   let emailBusy = false;
   let mobileBusy = false;
   let authListener = null;
+  let currentUser = null;
+  let tokenRefreshTimer = null;
+
+  async function refreshFirebaseToken(force = true) {
+    if (disposed || !shared.auth || !shared.auth.currentUser) return;
+    try {
+      const user = shared.auth.currentUser;
+      const idToken = await user.getIdToken(force);
+      if (disposed) return;
+      currentUser = user;
+      setStateValue("auth", {
+        idToken,
+        uid: user.uid,
+        email: user.email || null,
+        phoneNumber: user.phoneNumber || null,
+        loginMethod: user.email ? "email" : "mobile"
+      });
+    } catch (error) {
+      console.warn("Firebase token refresh failed:", error);
+      if (!disposed) say("Session refresh failed. Please sign in again.", true);
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (!document.hidden) refreshFirebaseToken(true);
+  }
 
   function say(text, isError = false) {
     if (disposed || !message || !message.isConnected) return;
@@ -331,8 +357,10 @@ export default function(component) {
   initFirebase().then(() => {
     if (disposed) return;
     if (shared.authUnsubscribe) shared.authUnsubscribe();
-    authListener = shared.authModule.onAuthStateChanged(shared.auth, async (user) => {
+    // onIdTokenChanged also fires when Firebase rotates an expiring ID token.
+    authListener = shared.authModule.onIdTokenChanged(shared.auth, async (user) => {
       if (disposed) return;
+      currentUser = user || null;
       if (user) {
         try {
           const idToken = await user.getIdToken();
@@ -354,6 +382,13 @@ export default function(component) {
       }
     });
     shared.authUnsubscribe = authListener;
+
+    // Refresh before the normal one-hour ID-token expiry and when the tab
+    // becomes visible again after being idle/backgrounded.
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    tokenRefreshTimer = window.setInterval(() => {
+      if (!document.hidden) refreshFirebaseToken(true);
+    }, 45 * 60 * 1000);
   }).catch((error) => {
     console.error("Firebase initialization failed:", error);
     say(error.message || "Unable to initialize secure login.", true);
@@ -374,6 +409,12 @@ export default function(component) {
       authListener();
       if (shared.authUnsubscribe === authListener) shared.authUnsubscribe = null;
     }
+    document.removeEventListener("visibilitychange", handleVisibilityChange);
+    if (tokenRefreshTimer !== null) {
+      window.clearInterval(tokenRefreshTimer);
+      tokenRefreshTimer = null;
+    }
+    currentUser = null;
     // Only clear the verifier when Streamlit truly unmounts this component.
     if (verifier) {
       try { verifier.clear(); } catch (error) { console.warn("CAPTCHA cleanup:", error); }
@@ -407,6 +448,8 @@ def render_firebase_login():
     )
 
     auth_data = getattr(result, "auth", None)
+    if auth_data is None and isinstance(result, dict):
+        auth_data = result.get("auth")
     if isinstance(auth_data, dict):
         if auth_data.get("signedOut"):
             st.session_state.pop("imt_firebase_auth", None)
