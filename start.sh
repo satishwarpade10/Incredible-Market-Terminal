@@ -12,7 +12,7 @@ html = p.read_text()
 
 html = re.sub(
     r"<title>.*?</title>",
-    "<title>Incredible Market Terminal | NSE Market Intelligence</title>",
+    "<title>Incredible Learning Academy | Learn, Practice, Grow</title>",
     html,
     count=1,
     flags=re.I | re.S
@@ -21,15 +21,15 @@ html = re.sub(
 if 'property="og:title"' not in html:
     metadata = """
     <meta property="og:type" content="website">
-    <meta property="og:title" content="Incredible Market Terminal">
-    <meta property="og:description" content="NSE F&O scanners, historical chart patterns, swing trading opportunities and financial market intelligence.">
+    <meta property="og:title" content="Incredible Learning Academy">
+    <meta property="og:description" content="Online courses in competitive exams, management, computer skills, technical education and skill development.">
     <meta property="og:url" content="https://www.incredmt.com/">
-    <meta name="description" content="Incredible Market Terminal - Your unified stock market intelligence workspace.">
+    <meta name="description" content="Incredible Learning Academy - Online learning in competitive exams, management, technology and skill development.">
     """
     html = html.replace("</head>", metadata + "\n</head>", 1)
 
 p.write_text(html)
-print("Incredible Market Terminal branding applied.")
+print("Incredible Learning Academy branding applied.")
 
 PY
 
