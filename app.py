@@ -207,132 +207,64 @@ def render_lesson(course_id: str):
 
 
 def render_pay_component(course: dict):
-    """Razorpay checkout launched from this approved site (incredmt.com)."""
-    # Checkout now opens on this approved website (incredmt.com), not on the Render domain.
+    """Create a secure order and open the standalone hosted order-summary page."""
     checkout_button_data = {
         "api_base": API_BASE,
         "plan_id": course["plan_id"],
         "id_token": id_token,
     }
-    checkout_button_json = json.dumps(checkout_button_data, ensure_ascii=False).replace("</", "<\\/")
+    checkout_button_json = json.dumps(
+        checkout_button_data, ensure_ascii=False
+    ).replace("</", "<\\/")
     checkout_button_html = r"""<!doctype html>
 <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 *{box-sizing:border-box}
 body{margin:0;font-family:Arial,Helvetica,sans-serif}
-button{width:100%;border:0;border-radius:8px;padding:13px 16px;background:linear-gradient(135deg,#047857,#059669);color:#fff;box-shadow:0 6px 16px rgba(5,150,105,.25);
-font-size:14px;font-weight:700;cursor:pointer}
+button{width:100%;border:0;border-radius:12px;padding:14px 16px;
+background:linear-gradient(135deg,#047857,#059669);color:#fff;
+box-shadow:0 6px 16px rgba(5,150,105,.20);font-size:15px;font-weight:750;cursor:pointer}
 button:disabled{opacity:.65;cursor:wait}
 #message{font-size:13px;line-height:1.45;margin-top:8px;color:#64748b}
 </style></head><body>
-<button id="subscribe" type="button">Pay securely with Razorpay</button>
+<button id="subscribe" type="button">Subscribe Now</button>
 <div id="message" role="status" aria-live="polite"></div>
 <script>
 const cfg = __BUTTON_CONFIG__;
 const button = document.getElementById("subscribe");
 const message = document.getElementById("message");
-const P = window.parent;   // same origin as www.incredmt.com (the Razorpay-approved website)
-
-function say(t){ message.textContent = t; }
-function reset(label){ button.disabled = false; button.textContent = label || "Pay securely with Razorpay"; }
-
-// Load Razorpay Checkout into the MAIN page (not this tiny frame) so the payment
-// window covers the whole screen and Razorpay sees the approved website origin.
-function loadRazorpay(){
-  return new Promise(function(resolve, reject){
-    if (P.Razorpay) return resolve();
-    var s = P.document.createElement("script");
-    s.src = "https://checkout.razorpay.com/v1/checkout.js";
-    s.onload = resolve;
-    s.onerror = function(){ reject(new Error("Secure checkout could not load. Check your internet and try again.")); };
-    P.document.head.appendChild(s);
-  });
-}
-
-async function verify(resp){
-  say("Payment received. Verifying and unlocking your course…");
-  button.textContent = "Verifying…";
-  try {
-    const r = await fetch(cfg.api_base + "/verify-payment-checkout", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({
-    razorpay_order_id: resp.razorpay_order_id,
-    razorpay_payment_id: resp.razorpay_payment_id,
-    razorpay_signature: resp.razorpay_signature
-      })
+function say(t){message.textContent=t;}
+button.addEventListener("click", async function(){
+  button.disabled=true;
+  button.textContent="Preparing secure order…";
+  say("Creating your order. Please wait.");
+  try{
+    const response=await fetch(cfg.api_base+"/create-order",{
+      method:"POST",
+      headers:{"Content-Type":"application/json","Authorization":"Bearer "+cfg.id_token},
+      body:JSON.stringify({plan_id:cfg.plan_id})
     });
-    const b = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(typeof b.detail === "string" ? b.detail : "Verification failed.");
-    button.textContent = "Payment successful ✓";
-    say("Payment confirmed. Your lifetime access is active. Refreshing…");
-    setTimeout(function(){ try { P.location.reload(); } catch(e) { say("Payment confirmed ✓ Press “Refresh course subscription access” at the bottom of the page."); } }, 1500);
-  } catch (e) {
-    say("Payment may have gone through, but confirmation is pending. Do NOT pay again. Wait a minute, then press “Refresh course subscription access” at the bottom. " + (e.message || ""));
-    button.textContent = "Confirmation pending";
-  }
-}
-
-button.addEventListener("click", async function () {
-  button.disabled = true;
-  button.textContent = "Preparing secure checkout…";
-  say("Creating your order securely. Please wait.");
-  try {
-    const response = await fetch(cfg.api_base + "/create-order", {
-      method: "POST",
-      headers: {"Content-Type": "application/json", "Authorization": "Bearer " + cfg.id_token},
-      body: JSON.stringify({plan_id: cfg.plan_id})
-    });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const d = result.detail;
-      throw new Error(typeof d === "string" ? d : "Could not create the payment order. Please try again.");
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok){
+      const detail=result.detail;
+      throw new Error(typeof detail==="string"?detail:"Could not create the order. Please try again.");
     }
-    await loadRazorpay();
-    const rzp = new P.Razorpay({
-      key: result.key_id,
-      amount: result.amount,
-      currency: result.currency,
-      order_id: result.order_id,
-      name: "Incredible Learning Academy",
-      description: (result.checkout && result.checkout.description) || "Course purchase",
-      theme: {color: "#047857"},
-      retry: {enabled: true},
-      handler: verify,
-      modal: {ondismiss: function(){ reset("Pay securely with Razorpay"); say("Checkout closed. If you already paid, do not pay again — press “Refresh course subscription access” below."); }}
-    });
-    rzp.on("payment.failed", function(f){
-      const err = (f && f.error) || {};
-      reset("Try Payment Again");
-      say("Payment not completed: " + (err.description || err.reason || "please try another payment method."));
-    });
-    rzp.open();
-    say("");
-  } catch (error) {
-    say(error.message || "Unable to start checkout. Please try again.");
-    reset("Try Again");
+    if(!result.checkout_url){
+      throw new Error("The payment API did not return a hosted checkout link. Please contact support.");
+    }
+    say("Opening your secure order summary…");
+    window.top.location.assign(result.checkout_url);
+  }catch(error){
+    say(error.message||"Unable to start checkout. Please try again.");
+    button.disabled=false;
+    button.textContent="Try Again";
   }
 });
 </script></body></html>"""
-    checkout_button_html = checkout_button_html.replace("__BUTTON_CONFIG__", checkout_button_json)
-    components.html(checkout_button_html, height=120, scrolling=False)
-
-@st.dialog("Order summary")
-def order_summary_dialog(course: dict):
-    st.markdown(f"""
-<div style="border:1px solid #e2e8f0;background:#f8fafc;border-radius:16px;padding:16px 18px;">
-  <div style="font-size:13px;color:#64748b;">Selected course</div>
-  <div style="font-size:17px;font-weight:750;color:#14213d;margin-top:4px;">{course['title']} — Lifetime Access</div>
-  <div style="font-size:32px;font-weight:850;color:#047857;margin-top:10px;">₹3,000.00 <span style="font-size:13px;color:#64748b;font-weight:600;">INR</span></div>
-</div>
-<div style="display:flex;justify-content:space-between;font-weight:700;margin:16px 2px 6px;color:#14213d;"><span>Total payable</span><span>₹3,000.00</span></div>
-<div style="font-size:13px;color:#64748b;line-height:1.55;margin-bottom:10px;">
-  ✓ Secure payment processing by Razorpay<br>
-  ✓ UPI, Net Banking, cards and other methods<br>
-  ✓ Lifetime access is activated after server-side payment verification<br>
-  🔒 Do not close this page while payment confirmation is in progress.
-</div>""", unsafe_allow_html=True)
-    render_pay_component(course)
+    checkout_button_html = checkout_button_html.replace(
+        "__BUTTON_CONFIG__", checkout_button_json
+    )
+    components.html(checkout_button_html, height=82, scrolling=False)
 
 
 def render_paid_card(course: dict):
@@ -352,8 +284,7 @@ def render_paid_card(course: dict):
         if not id_token:
             st.warning("Sign in above before subscribing.")
             return
-        if st.button("Subscribe Now", key=f"subscribe_{course['id']}", type="primary", use_container_width=True):
-            order_summary_dialog(course)
+        render_pay_component(course)
 
 
 if selected == "Learning Library":
