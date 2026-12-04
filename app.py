@@ -231,75 +231,49 @@ def render_paid_card(course: dict):
                 st.error(f"Could not start checkout: {exc}")
         checkout = st.session_state.get(f"ila_checkout_{course['id']}")
         if checkout:
-            st.caption("Selected plan: " + course["plan_label"] + ". Razorpay opens directly from this approved website; Render securely verifies the payment and activates lifetime access.")
+            # Restore the dedicated order-summary interface shown before Razorpay Checkout.
+            # Razorpay's standard payment-options modal is still opened by the green button.
             checkout_json = json.dumps(checkout, ensure_ascii=False).replace("</", "<\\/")
             checkout_html = r'''<!doctype html>
-<html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body style="margin:0;font-family:Arial,sans-serif;background:transparent;color:#14213d">
-<button id="ila-pay" style="width:100%;padding:14px 18px;border:0;border-radius:12px;background:#087f5b;color:#fff;font-size:16px;font-weight:700;cursor:pointer">Pay ₹3,000 securely with Razorpay</button>
-<button id="ila-check" style="width:100%;margin-top:8px;padding:10px 14px;border:1px solid #d7e9e2;border-radius:10px;background:#eef5f3;color:#087f5b;font-size:14px;font-weight:700;cursor:pointer">Check payment status</button>
-<div id="ila-message" role="status" aria-live="polite" style="margin-top:8px;font-size:13px;line-height:1.45;color:#475569"></div>
-<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
-<script>
-const cfg = __CHECKOUT_CONFIG__;
-const pay = document.getElementById('ila-pay');
-const check = document.getElementById('ila-check');
-const message = document.getElementById('ila-message');
-function say(text, color) { message.textContent = text; if (color) message.style.color = color; }
-async function checkStatus() {
-  try {
-    const r = await fetch(cfg.status_url, {cache:'no-store'});
-    const data = await r.json();
-    if (r.ok && data.status === 'paid') {
-      say('Payment confirmed. Return to the course page and tap “Refresh course subscription access”.', '#087f5b');
-      pay.disabled = true; check.disabled = true; pay.textContent = 'Payment successful'; return true;
-    }
-  } catch (e) {}
-  say('Payment is not confirmed yet. If you have just paid, wait a few seconds and check again. Do not pay twice while the status is pending.', '#b45309');
-  return false;
-}
-async function verifyPayment(result) {
-  pay.disabled = true; pay.textContent = 'Verifying payment…';
-  say('Payment received. Verifying with Razorpay and activating lifetime course access…');
-  try {
-    const r = await fetch(cfg.verify_url, {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({razorpay_order_id:result.razorpay_order_id, razorpay_payment_id:result.razorpay_payment_id, razorpay_signature:result.razorpay_signature})
-    });
-    const data = await r.json().catch(()=>({}));
-    if (!r.ok) throw new Error(data.detail || 'Payment verification is pending');
-    say('Payment verified and lifetime course access activated. Return to the course page and refresh access.', '#087f5b');
-    pay.textContent = 'Payment successful'; check.disabled = true;
-  } catch (e) {
-    say('Payment may have succeeded, but verification is pending. Do not pay again. Use “Check payment status”. ' + e.message, '#b45309');
-    pay.disabled = true;
-    check.disabled = false;
-  }
-}
-pay.addEventListener('click', function() {
-  if (typeof Razorpay === 'undefined') { say('Razorpay Checkout could not load. Check your connection and reload the page.', '#b91c1c'); return; }
-  pay.disabled = true; pay.textContent = 'Opening Razorpay…';
-  const checkout = new Razorpay({
-    key:cfg.key, amount:cfg.amount, currency:cfg.currency, name:cfg.name,
-    description:cfg.description, order_id:cfg.order_id,
-    handler:verifyPayment, theme:{color:'#087f5b'},
-    modal:{ondismiss:function(){ pay.disabled=false; pay.textContent='Pay ₹3,000 securely with Razorpay'; say('Checkout closed. If you completed payment, check its status before trying again.'); }}
-  });
-  checkout.on('payment.failed', function(response) {
-    const error = response && response.error ? response.error : {};
-    pay.disabled=false; pay.textContent='Try payment again';
-    say('Payment was not completed: ' + (error.description || error.reason || 'Please try another enabled payment method.'), '#b91c1c');
-  });
-  checkout.open();
-});
-check.addEventListener('click', async function(){
-  check.disabled = true; check.textContent = 'Checking…';
-  const paid = await checkStatus();
-  check.disabled = paid; check.textContent = paid ? 'Payment confirmed' : 'Check payment status';
-});
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fc;color:#172334;font-family:Arial,Helvetica,sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:18px 10px 24px}
+.panel{background:#fff;border:1px solid #e5eaf0;border-radius:24px;padding:24px 22px;margin-bottom:16px;box-shadow:0 8px 26px rgba(15,23,42,.045)}
+.brand{display:flex;align-items:center;gap:12px;margin:4px 0 18px}.logo{width:48px;height:48px;border-radius:14px;background:#079b79;color:white;display:grid;place-items:center;font-weight:800;font-size:20px}
+.brand-title{font-size:19px;font-weight:750}.brand-sub{color:#748094;font-size:13px;margin-top:3px}
+.eyebrow{font-size:12px;letter-spacing:1.3px;text-transform:uppercase;font-weight:800;color:#07866a}
+h1{font-size:clamp(25px,5vw,34px);line-height:1.15;letter-spacing:-.7px;margin:14px 0}
+.lead{font-size:16px;line-height:1.65;color:#687487;margin:0}
+.features{display:grid;gap:14px;margin-top:22px}.feature{display:flex;gap:12px;align-items:flex-start;color:#596576;font-size:15px;line-height:1.4}.tick{width:27px;height:27px;flex:none;border-radius:50%;background:#e8f8f1;color:#087b5b;display:grid;place-items:center;font-weight:900}
+h2{font-size:19px;margin:0 0 20px}.plan{background:#f8fafc;border:1px solid #e5eaf0;border-radius:17px;padding:18px}.muted{font-size:14px;color:#748094}.planname{font-size:20px;font-weight:750;line-height:1.3;margin-top:7px}.price{font-size:38px;font-weight:850;letter-spacing:-1px;color:#078260;margin-top:12px}.price small{font-size:15px;color:#758094;font-weight:600;letter-spacing:0}
+.rule{height:1px;background:#edf0f4;margin:22px 0}.total{display:flex;justify-content:space-between;align-items:center;font-size:18px;font-weight:750}.secure{font-size:13px;color:#7a8493;line-height:1.55;margin:20px 0}
+button{width:100%;border:0;border-radius:13px;padding:17px 16px;font-size:17px;font-weight:800;cursor:pointer}.pay{background:linear-gradient(135deg,#078260,#079d78);color:#fff;box-shadow:0 8px 18px rgba(7,130,96,.16)}.pay:disabled{opacity:.65;cursor:wait}.check{margin-top:10px;background:#eff6f4;color:#087b5b;border:1px solid #dcebe5;font-size:15px;padding:14px}.status{display:none;margin-top:13px;border-radius:12px;padding:13px;font-size:13px;line-height:1.5}.status.show{display:block}.status.info{background:#eff6ff;color:#1d4ed8}.status.error{background:#fff1f2;color:#be123c}.status.success{background:#ecfdf5;color:#047857}.back{display:block;margin-top:20px;color:#4b5869;text-decoration:none;font-weight:650;font-size:14px}.foot{text-align:center;color:#98a1ae;font-size:12px;padding:6px}
+</style></head><body><main class="wrap">
+<header class="brand"><div class="logo">IL</div><div><div class="brand-title">Incredible Learning Academy</div><div class="brand-sub">Secure subscription checkout</div></div></header>
+<section class="panel"><div class="eyebrow">Secure payment</div><h1>Complete your subscription</h1><p class="lead">You are one step away from accessing your course. Payments are securely processed by Razorpay. Your access is enabled only after payment verification.</p>
+<div class="features"><div class="feature"><span class="tick">✓</span><span>Secure payment processing by Razorpay</span></div><div class="feature"><span class="tick">✓</span><span>UPI, Net Banking, cards and other methods available when enabled on your Razorpay account</span></div><div class="feature"><span class="tick">✓</span><span>Lifetime course access is activated after server-side payment verification</span></div></div></section>
+<section class="panel"><h2>Order summary</h2><div class="plan"><div class="muted">Selected course</div><div class="planname" id="plan-name"></div><div class="price" id="price"></div></div>
+<div class="rule"></div><div class="total"><span>Total payable</span><span id="total"></span></div><p class="secure">🔒 Your payment details are handled by Razorpay. Do not close this page while payment confirmation is in progress.</p>
+<button class="pay" id="pay-button" type="button">Pay securely with Razorpay</button><button class="check" id="check-button" type="button">Check payment status</button><div id="status" class="status info" aria-live="polite"></div><a class="back" href="javascript:history.back()">← Return to Incredible Learning Academy</a></section>
+<div class="foot">Incredible Learning Academy · Secure checkout</div></main>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script><script>
+const cfg=__CHECKOUT_CONFIG__;
+const payButton=document.getElementById('pay-button'),checkButton=document.getElementById('check-button'),statusBox=document.getElementById('status');
+document.getElementById('plan-name').textContent=cfg.description||'Lifetime Course Access';
+document.getElementById('price').innerHTML='₹'+(Number(cfg.amount)/100).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})+' <small>INR</small>';
+document.getElementById('total').textContent='₹'+(Number(cfg.amount)/100).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
+let paymentResponseReceived=false;
+function showStatus(message,kind){statusBox.textContent=message;statusBox.className='status show '+kind;}
+function paymentConfirmed(){showStatus('Payment verified and lifetime course access activated. Return to the course page and refresh course access.','success');payButton.disabled=true;payButton.textContent='Payment successful';checkButton.disabled=true;}
+async function checkPaymentStatus(){checkButton.disabled=true;checkButton.textContent='Checking…';try{const r=await fetch(cfg.status_url,{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Status check failed');if(d.status==='paid'){paymentConfirmed();return;}showStatus('Payment is not confirmed yet. If you have just paid, wait and check again. Do not pay twice while status is pending.','info');}catch(e){showStatus('Could not check payment status: '+e.message,'error');}finally{if(!statusBox.classList.contains('success')){checkButton.disabled=false;checkButton.textContent='Check payment status';}}}
+async function verifyPayment(result){paymentResponseReceived=true;payButton.disabled=true;payButton.textContent='Verifying payment…';showStatus('Payment received. Verifying securely and activating lifetime course access…','info');try{const r=await fetch(cfg.verify_url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({razorpay_order_id:result.razorpay_order_id,razorpay_payment_id:result.razorpay_payment_id,razorpay_signature:result.razorpay_signature})});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||'Verification is pending');paymentConfirmed();}catch(e){showStatus('Payment may have succeeded, but verification is pending. Do not pay again. Use Check payment status. '+e.message,'error');checkButton.disabled=false;}}
+payButton.addEventListener('click',function(){if(typeof Razorpay==='undefined'){showStatus('Razorpay Checkout could not load. Check your connection and reload.','error');return;}payButton.disabled=true;payButton.textContent='Opening Razorpay…';const checkout=new Razorpay({key:cfg.key,amount:cfg.amount,currency:cfg.currency,name:cfg.name,description:cfg.description,order_id:cfg.order_id,handler:verifyPayment,theme:{color:'#078260'},retry:{enabled:true},modal:{ondismiss:function(){if(!paymentResponseReceived){payButton.disabled=false;payButton.textContent='Pay securely with Razorpay';}showStatus('Checkout closed. If you completed payment, check its status before trying again.','info');}}});checkout.on('payment.failed',function(resp){const err=resp&&resp.error?resp.error:{};paymentResponseReceived=false;payButton.disabled=false;payButton.textContent='Try payment again';showStatus('Payment was not completed: '+(err.description||err.reason||'Please choose another enabled method.'),'error');});checkout.open();});
+checkButton.addEventListener('click',checkPaymentStatus);
 </script></body></html>'''
             checkout_html = checkout_html.replace("__CHECKOUT_CONFIG__", checkout_json)
-            components.html(checkout_html, height=145, scrolling=False)
+            components.html(checkout_html, height=760, scrolling=True)
+
 
 
 if selected == "Learning Library":
