@@ -395,7 +395,19 @@ pay.addEventListener("click",async function(){
         if(!received){pay.disabled=false;pay.textContent="Pay securely with Razorpay";}
         show("Checkout closed. If you completed a payment, use “Check payment status” before trying again.","info");
       }},
-      theme:{color:"#047857"},retry:{enabled:true}
+      theme:{color:"#047857"},retry:{enabled:true},
+      /* Show every payment method up-front (UPI, cards, net banking, wallets)
+         instead of the single "PhonePe / More Options" shortcut screen. */
+      config:{display:{
+        blocks:{
+          upi:{name:"Pay via UPI",instruments:[{method:"upi"}]},
+          card:{name:"Cards",instruments:[{method:"card"}]},
+          netbanking:{name:"Net Banking",instruments:[{method:"netbanking"}]},
+          wallet:{name:"Wallets",instruments:[{method:"wallet"}]}
+        },
+        sequence:["block.upi","block.card","block.netbanking","block.wallet"],
+        preferences:{show_default_blocks:false}
+      }}
     });
     rz.on("payment.failed",function(ev){
       const e=ev&&ev.error?ev.error:{};
