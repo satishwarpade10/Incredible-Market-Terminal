@@ -345,9 +345,56 @@ def verify_email_otp(data: EmailOTPVerify):
 
 # ---------- Health and plans ----------
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 def home():
-    return {"service": "Incredible Learning Academy API", "status": "running"}
+    """Public education-business landing page for Razorpay website review.
+
+    Keep this on the same host used by the hosted checkout. Do not redirect
+    the root URL to another domain: Razorpay reviewers must be able to open
+    this page and see the actual educational services offered.
+    """
+    return HTMLResponse(content="""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incredible Learning Academy | Online Courses</title>
+  <meta name="description" content="Online educational courses for competitive examinations, professional and management skills, and technical skill development.">
+  <style>
+    :root{color-scheme:light;--ink:#172536;--muted:#5e6b78;--green:#087f5b;--line:#e4eaf0;--bg:#f4f7fb}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+    header{background:linear-gradient(115deg,#102b3b,#087f75);color:#fff;padding:38px 20px}
+    .wrap{max-width:980px;margin:auto}.eyebrow{font-size:12px;letter-spacing:2px;font-weight:700;opacity:.85}
+    h1{font-size:clamp(30px,5vw,46px);line-height:1.12;margin:10px 0}header p{max-width:720px;margin:12px 0 0;color:#e2f4f1}
+    main{padding:28px 18px 52px}.intro,.course{background:#fff;border:1px solid var(--line);border-radius:16px;padding:22px;margin:0 0 18px;box-shadow:0 5px 20px rgba(22,42,60,.04)}
+    h2{font-size:23px;margin:0 0 10px}h3{font-size:18px;margin:0 0 8px}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}
+    .price{font-size:24px;font-weight:750;color:var(--green);margin:12px 0 2px}.tag{display:inline-block;border-radius:20px;background:#e7f6f0;color:#087451;padding:4px 10px;font-size:12px;font-weight:700}
+    ul{padding-left:20px;margin:10px 0}.notice{background:#eef7f5;border-left:4px solid var(--green);padding:14px 16px;border-radius:8px}
+    footer{border-top:1px solid var(--line);padding:20px;color:var(--muted);font-size:13px}
+    a{color:#0867a8} 
+  </style>
+</head>
+<body>
+<header><div class="wrap"><div class="eyebrow">LEARN · PRACTICE · GROW</div>
+<h1>Incredible Learning Academy</h1>
+<p>Online educational learning for competitive examinations, professional development, management, computer skills and technical education.</p>
+</div></header>
+<main class="wrap">
+<section class="intro"><h2>About our learning services</h2>
+<p>Incredible Learning Academy provides structured educational materials, lessons, examples and practice activities to help learners build knowledge and practical skills. Students can access free introductory learning and purchase lifetime access to selected premium courses.</p>
+<p class="notice"><strong>Delivery:</strong> Digital educational content is provided online through the student learning website after the applicable access is confirmed.</p></section>
+<section><h2>Courses and pricing</h2><div class="grid">
+<article class="course"><span class="tag">PREMIUM COURSE</span><h3>Competitive Examination Preparation</h3><p class="muted">Study planning, reasoning, quantitative aptitude, general awareness, practice questions and revision guidance.</p><div class="price">₹3,000</div><p class="muted">One-time payment · Lifetime course access</p></article>
+<article class="course"><span class="tag">PREMIUM COURSE</span><h3>Professional &amp; Management Skills</h3><p class="muted">Management principles, human resource management, leadership, communication and workplace skills.</p><div class="price">₹3,000</div><p class="muted">One-time payment · Lifetime course access</p></article>
+<article class="course"><span class="tag">PREMIUM COURSE</span><h3>Technical &amp; Skill Development</h3><p class="muted">Technical fundamentals, workplace safety, troubleshooting, digital productivity and practical skill development.</p><div class="price">₹3,000</div><p class="muted">One-time payment · Lifetime course access</p></article>
+</div></section>
+<section class="intro"><h2>Free learning</h2><ul><li>Quantitative Aptitude Foundations</li><li>Human Resource Management Essentials</li><li>Computer &amp; Digital Productivity</li></ul>
+<p class="muted">Free introductory lessons include learning notes, examples and self-assessment activities.</p></section>
+<section class="intro"><h2>Student access and payment</h2><p>Students sign in to the learning portal to access their course materials. Premium course access is granted after payment is successfully confirmed by the payment provider and verified by the platform.</p><p>Each premium course listed above is a separate one-time purchase. The listed fee is ₹3,000 per course and provides lifetime access to that course.</p></section>
+<section class="intro"><h2>Contact and website</h2><p>Primary learning website: <a href="https://www.incredmt.com/">https://www.incredmt.com/</a></p><p class="muted">For course information and student access, use the Incredible Learning Academy website.</p></section>
+</main>
+<footer><div class="wrap">Incredible Learning Academy · Online educational courses · Digital learning materials</div></footer>
+</body></html>""")
 
 
 @app.get("/health")
@@ -409,11 +456,35 @@ def create_order(data: OrderRequest, authorization: str = Header(None)):
         "checkout_expires_at": checkout_expires_at,
         "created_at": firestore.SERVER_TIMESTAMP,
     })
+    # Preferred flow: launch Razorpay Checkout from the approved primary
+    # website (www.incredmt.com). Render remains the private payment API for
+    # order creation, signature verification, status checks and Firebase access.
+    # Keep checkout_url for backward compatibility with older website builds.
     checkout_url = (
         f"{PUBLIC_PAYMENT_API_URL}/checkout/{quote(order['id'], safe='')}"
         f"?token={quote(checkout_token, safe='')}"
     )
-    return {"order_id": order["id"], "amount": amount, "currency": "INR", "key_id": RAZORPAY_KEY_ID, "checkout_url": checkout_url}
+    checkout_config = {
+        "key": RAZORPAY_KEY_ID,
+        "amount": amount,
+        "currency": "INR",
+        "name": "Incredible Learning Academy",
+        "description": str(plan.get("name", data.plan_id)),
+        "order_id": order["id"],
+        "verify_url": f"{PUBLIC_PAYMENT_API_URL}/verify-payment-checkout",
+        "status_url": (
+            f"{PUBLIC_PAYMENT_API_URL}/checkout-status/{quote(order['id'], safe='')}"
+            f"?token={quote(checkout_token, safe='')}"
+        ),
+    }
+    return {
+        "order_id": order["id"],
+        "amount": amount,
+        "currency": "INR",
+        "key_id": RAZORPAY_KEY_ID,
+        "checkout_url": checkout_url,
+        "checkout": checkout_config,
+    }
 
 
 def activate_subscription(order_id, payment_id):
