@@ -45,7 +45,7 @@ if not log.handlers:  # make our messages visible in Render Logs
 IST = ZoneInfo("Asia/Kolkata")
 SCRIP_MASTER_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 _ENV_NAMES = ("ANGEL_API_KEY", "ANGEL_CLIENT", "ANGEL_PIN", "ANGEL_TOTP_KEY")
-_MASTER_CACHE = os.path.join(tempfile.gettempdir(), "imt_angel_nse_tokens.json")
+_MASTER_CACHE = os.path.join(tempfile.gettempdir(), "imt_angel_nse_tokens_v2.json")
 _MASTER_TTL = 24 * 3600
 _MASTER_RETRY_AFTER = 300      # seconds to wait after a failed scrip-master download
 _LOGIN_RETRY_AFTER = 60
@@ -70,6 +70,16 @@ _INDEX_TOKENS = {
     "^CNXMIDCP": ("NIFTY MID SELECT", "99926074"),
 }
 
+# Indices without a fixed token above are looked up by NAME in Angel's scrip master at runtime
+# (so ^CNXIT, ^CNXAUTO ... use Angel instead of silently falling back to Yahoo).
+_INDEX_NAME_HINTS = {
+    "^CNXIT": ("NIFTY IT",),
+    "^CNXAUTO": ("NIFTY AUTO",),
+    "^CNXPHARMA": ("NIFTY PHARMA",),
+    "^CNXFMCG": ("NIFTY FMCG",),
+    "^CNXMETAL": ("NIFTY METAL",),
+}
+
 # ----------------------------------------------------------------- shared state
 _lock = threading.RLock()
 _last_call = 0.0
@@ -87,6 +97,11 @@ _master_failed_at = 0.0
 def _err(msg: str) -> None:
     global _last_error
     _last_error = str(msg)[:150]
+
+
+def session():
+    """The logged-in SmartConnect object (or None). Used by live_feed for the WebSocket."""
+    return _login()
 
 
 def is_enabled() -> bool:
@@ -181,8 +196,13 @@ def _load_token_map() -> None:
             resp.raise_for_status()
             m: Dict[str, str] = {}
             for r in resp.json():
-                if r.get("exch_seg") == "NSE" and str(r.get("symbol", "")).endswith("-EQ"):
-                    m[r["symbol"][:-3].upper()] = str(r["token"])
+                if r.get("exch_seg") != "NSE":
+                    continue
+                sym = str(r.get("symbol", ""))
+                if sym.endswith("-EQ"):
+                    m[sym[:-3].upper()] = str(r["token"])
+                elif str(r.get("token", "")).startswith("99926"):   # NSE index; value = "token|Angel name"
+                    m["IDX:" + sym.upper()] = f"{r['token']}|{sym}"
             if not m:
                 raise ValueError("scrip master contained no NSE equities")
             _token_map.update(m)
@@ -204,6 +224,14 @@ def _token_for(ticker: str) -> Optional[Tuple[str, str]]:
     t = str(ticker).strip().upper()
     if t in _INDEX_TOKENS:
         return _INDEX_TOKENS[t]
+    if t in _INDEX_NAME_HINTS:
+        _load_token_map()
+        for name in _INDEX_NAME_HINTS[t]:
+            hit = _token_map.get("IDX:" + name)
+            if hit and "|" in hit:
+                tok, angel_name = hit.split("|", 1)
+                return (angel_name, tok)
+        return None
     if t.startswith("^") or not t.endswith(".NS"):
         return None
     base = t[:-3]

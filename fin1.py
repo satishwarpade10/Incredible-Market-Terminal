@@ -23,6 +23,7 @@ import streamlit.components.v1 as components
 import yfinance as yf
 import os
 import angel_data
+import live_feed
 import scanner_engine
 from precision_engine import enrich_candidates, backtest_signal_rules, walk_forward_holdout
 from PIL import Image as PILImage
@@ -640,21 +641,64 @@ def fetch_realtime_stock_chart_data(ticker: str, interval: str = "5m", period: s
         yf_logger.setLevel(prev)
 
 
-def render_realtime_stock_chart(
+def _plot_tick_chart(ticker, ticks_df, stop_loss, target_1r, target_2r) -> None:
+    """Tick-by-tick line: one point per live price update (not candles)."""
+    fig = make_subplots(rows=1, cols=1)
+    up = float(ticks_df["Price"].iloc[-1]) >= float(ticks_df["Price"].iloc[0])
+    fig.add_trace(
+        go.Scatter(
+            x=ticks_df.index, y=ticks_df["Price"], mode="lines+markers", name=f"{ticker} ticks",
+            line=dict(color="#059669" if up else "#dc2626", width=1.5, shape="linear"),
+            marker=dict(size=4),
+        ),
+        row=1, col=1,
+    )
+    for lvl, dash, color, label, pos in (
+        (stop_loss, "dash", "#dc2626", "SL", "top left"),
+        (target_1r, "dot", "#2563eb", "1R", "top left"),
+        (target_2r, "dashdot", "#059669", "2R", "bottom left"),
+    ):
+        if lvl is not None and np.isfinite(lvl):
+            fig.add_hline(y=float(lvl), line_dash=dash, line_color=color,
+                          annotation_text=f"{label} ₹{float(lvl):,.2f}", annotation_position=pos, row=1, col=1)
+    fig.update_layout(
+        title=f"Live Tick Chart — {ticker} ({len(ticks_df)} ticks)", height=500, template="plotly_white",
+        hovermode="x unified", margin=dict(l=12, r=12, t=50, b=12), uirevision=f"tick_{ticker}",
+    )
+    fig.update_yaxes(title_text="Price (₹)", row=1, col=1)
+    st.plotly_chart(fig, width='stretch')
+
+
+def _render_chart_body(
     ticker: str,
     interval: str = "5m",
     period: str = "5d",
     stop_loss: Optional[float] = None,
     target_1r: Optional[float] = None,
     target_2r: Optional[float] = None,
+    live_view: str = "off",
+    tick_minutes: int = 15,
 ) -> None:
     df = fetch_realtime_stock_chart_data(ticker=ticker, interval=interval, period=period)
     if df.empty:
         st.warning(f"No real-time OHLC bars returned for {ticker} ({interval}).")
         return
 
+    live = live_view in ("candles", "ticks")
+    quote = live_feed.get_quote(ticker) if live else {}
+    ticks_df = None
+    if live_view == "candles":
+        df = live_feed.overlay_live_tick(df, interval, ticker)
+    elif live_view == "ticks":
+        ticks_df = live_feed.tick_frame(ticker, tick_minutes)
+    if live:
+        st.caption(live_feed.status_line(ticker))
+
     latest_close = float(df["Close"].iloc[-1])
     prev_close = float(df["Close"].iloc[-2]) if len(df) > 1 else latest_close
+    if live and quote.get("ltp") and 0.5 * latest_close <= quote["ltp"] <= 2.0 * latest_close:
+        latest_close = float(quote["ltp"])
+        prev_close = float(quote.get("prev_close") or prev_close)   # day change vs previous close
     pct_change = ((latest_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
     bar_stamp = pd.Timestamp(df.index[-1])
     if bar_stamp.tzinfo is None:
@@ -662,16 +706,25 @@ def render_realtime_stock_chart(
     else:
         bar_stamp = bar_stamp.tz_convert(IST)
     last_bar_time = bar_stamp.strftime("%d %b %Y, %H:%M:%S IST")
+    if live and quote.get("ts"):
+        last_bar_time = pd.Timestamp(quote["ts"], unit="s", tz="UTC").tz_convert(IST).strftime("%d %b %Y, %H:%M:%S IST")
 
     # Two-column metric layout remains readable on narrow mobile screens.
     m1, m2 = st.columns(2)
     m1.metric("Stock", ticker)
-    m2.metric("Last Traded / Bar Close", f"₹{latest_close:,.2f}", f"{pct_change:+.2f}%")
+    m2.metric("Last Traded (live)" if live else "Last Traded / Bar Close", f"₹{latest_close:,.2f}", f"{pct_change:+.2f}%")
     m3, m4 = st.columns(2)
     m3.metric("Chart Interval", interval)
     m4.metric("Lookback Window", period)
-    st.markdown("**Latest Bar Timestamp (IST)**")
+    st.markdown("**Last Tick Time (IST)**" if live else "**Latest Bar Timestamp (IST)**")
     st.code(last_bar_time, language=None)
+
+    if live_view == "ticks":
+        if ticks_df is not None and len(ticks_df) >= 2:
+            _plot_tick_chart(ticker, ticks_df, stop_loss, target_1r, target_2r)
+            return
+        st.info("Waiting for live ticks. Outside 09:15 to 15:30 IST (Mon to Fri) there are no new trades; "
+                "the last candle chart is shown below.")
 
     fig = make_subplots(
         rows=2,
@@ -746,7 +799,7 @@ def render_realtime_stock_chart(
         )
 
     fig.update_layout(
-        title=f"Latest Available Chart — {ticker} ({interval})",
+        title=f"{'Live' if live_view == 'candles' else 'Latest Available'} Chart — {ticker} ({interval})",
         height=500,
         xaxis_rangeslider_visible=False,
         template="plotly_white",
@@ -757,6 +810,32 @@ def render_realtime_stock_chart(
     fig.update_yaxes(title_text="Volume", row=2, col=1)
 
     st.plotly_chart(fig, width='stretch')
+
+
+def render_realtime_stock_chart(
+    ticker: str,
+    interval: str = "5m",
+    period: str = "5d",
+    stop_loss: Optional[float] = None,
+    target_1r: Optional[float] = None,
+    target_2r: Optional[float] = None,
+    key_prefix: str = "chart",
+) -> None:
+    """Chart with an optional LIVE mode: updates every 1-5 s without a page refresh."""
+    key = re.sub(r"\W+", "_", f"{key_prefix}_{ticker}_{interval}_{period}")
+    live_on = st.toggle("🔴 Live real-time price (tick-by-tick)", value=False, key=f"live_on_{key}")
+    if not live_on:
+        _render_chart_body(ticker, interval, period, stop_loss, target_1r, target_2r, "off", 15)
+        return
+    c1, c2, c3 = st.columns(3)
+    view_label = c1.radio("Live view", ["Candles + live tick", "Tick-by-tick line"], key=f"live_view_{key}")
+    tick_minutes = c2.selectbox("Tick window (minutes)", [5, 15, 30, 60, 375], index=1, key=f"live_win_{key}",
+                                help="375 = the whole trading session")
+    refresh_s = c3.selectbox("Refresh every (seconds)", [1, 2, 5], index=0, key=f"live_rf_{key}")
+    live_feed.subscribe([ticker])
+    view = "candles" if view_label.startswith("Candles") else "ticks"
+    runner = st.fragment(run_every=float(refresh_s))(_render_chart_body)
+    runner(ticker, interval, period, stop_loss, target_1r, target_2r, view, int(tick_minutes))
 
 
 def _clean_text(raw_text: str) -> str:
@@ -1143,6 +1222,7 @@ def render_daily_scanner_tab() -> None:
         )
 
     render_realtime_stock_chart(
+        key_prefix="scanner",
         ticker=str(picked_row["Ticker"]),
         interval=rt_interval,
         period=rt_period,
@@ -2040,11 +2120,12 @@ def render_paid_fno_and_index_tab() -> None:
     if fno_df is not None and not fno_df.empty:
         st.markdown(f"**All ranked F&O candidates ({len(fno_df)})**")
         _render_scan_table(fno_df, "fno_setups")
+        live_feed.render_live_price_table(fno_df["Ticker"].tolist(), key="fno_live")
         pick=st.selectbox("Inspect chart (all ranked candidates)",fno_df["Ticker"].tolist(),key="paid_fno_chart_pick")
         row=fno_df[fno_df["Ticker"]==pick].iloc[0]
         chart_tf = active_tf if active_tf in PAID_FNO_TIMEFRAMES else "1d"
         chart_period = PAID_FNO_PERIODS.get(chart_tf, "1y")
-        render_realtime_stock_chart(ticker=str(pick), interval=chart_tf, period=chart_period, stop_loss=row.get("StopLoss"), target_1r=row.get("Target1R"), target_2r=row.get("Target2R"))
+        render_realtime_stock_chart(key_prefix="fno", ticker=str(pick), interval=chart_tf, period=chart_period, stop_loss=row.get("StopLoss"), target_1r=row.get("Target1R"), target_2r=row.get("Target2R"))
         if st.button("Run chronological holdout validation (research only)", key="fno_holdout_btn"):
             try:
                 hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
@@ -2114,6 +2195,7 @@ def render_paid_swing_trading_tab() -> None:
             st.warning(f"Historical check unavailable: {exc}")
     row = df[df["Ticker"] == pick].iloc[0]
     render_realtime_stock_chart(
+        key_prefix="swing",
         ticker=str(pick),
         interval="1d",
         period="6mo",
@@ -2177,6 +2259,7 @@ def render_paid_investment_tab() -> None:
             st.warning(f"Historical check unavailable: {exc}")
     row = df[df["Ticker"] == pick].iloc[0]
     render_realtime_stock_chart(
+        key_prefix="invest",
         ticker=str(pick),
         interval="1d",
         period="1y",
