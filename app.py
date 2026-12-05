@@ -1253,7 +1253,7 @@ with st.container(border=True, key="imt_latest_news"):
 # =========================================================
 
 st.divider()
-st.caption("Data source: Yahoo Finance OHLC & open financial news RSS feeds (Moneycontrol, Business Standard, Mint).")
+st.caption("Data source: Financial news RSS feeds (Moneycontrol, Business Standard, Mint,etc).")
 st.caption("Historical pattern similarity and automated news aggregation are for research only, not investment advice.")
 st.caption("Incredible Market Terminal • NSE F&O scanners, pattern research, swing setups and investment ideas.")
-st.caption("Market investments are subject to risk. Scanner output and recommendations are for information and research only and do not guarantee returns. Please consult a SEBI-registered adviser before trading or investing.")
+st.caption("Market investments are subject to Market risk. Scanner output and recommendations are for information and research only and do not guarantee returns. Please consult a SEBI-registered adviser before trading or investing.")
