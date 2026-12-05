@@ -8,7 +8,7 @@ import streamlit as st
 def apply_theme(dark=True):
     bg, panel, ink, muted, border = ('#080f1d','#111c2d','#e6edf7','#a6b5c9','#29384d') if dark else ('#f1f5f9','#ffffff','#14243a','#52647a','#dbe3ec')
     st.markdown(f'''<style>
-    :root {{ --ink:{ink}; --muted:{muted}; --line:{border}; }}
+    :root {{ --ink:{ink}; --muted:{muted}; --line:{border}; --imt-rec-bg:{'#12382f' if dark else '#DDF7E9'}; --imt-rec-ink:{'#8ce9bd' if dark else '#075B3B'}; --imt-rec-hover:{'#194b3d' if dark else '#C7F0DA'}; }}
     .stApp, [data-testid="stHeader"], [data-testid="stSidebar"] {{background:{bg};color:{ink};}}
     .stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp label,.tm-section {{color:{ink};}}
     .stApp [data-testid="stCaptionContainer"], .tm-subtle {{color:{muted};}}
@@ -35,6 +35,24 @@ def apply_theme(dark=True):
     [data-testid="stCode"] code {{color:{ink} !important;}}
     [data-testid="stExpander"] details {{border-color:{border} !important;}}
     @media(max-width:760px) {{.imt-indices {{grid-template-columns:repeat(2,minmax(0,1fr));}} .block-container {{padding-left:12px;padding-right:12px;}} .tm-brand > div:last-child {{flex-basis:100%;}} .tm-hero {{padding:14px;}} .tm-logo img {{height:64px;}}}}
+    .stApp [data-testid="stMarkdownContainer"] a {{color:{'#83b8ff' if dark else '#1756a9'} !important;text-decoration:underline;}}
+    .stApp [data-testid="stMarkdownContainer"] p, .stApp [data-testid="stWidgetLabel"] p {{color:{ink};}}
+    .stApp [data-testid="stCaptionContainer"], .stApp [data-testid="stCaptionContainer"] p {{color:{muted} !important;}}
+    .stApp [data-baseweb="select"] div, .stApp [data-baseweb="input"] div, .stApp [data-baseweb="input"] input, .stApp [data-testid="stNumberInput"] button {{background:{panel} !important;color:{ink} !important;}}
+    [data-baseweb="popover"] [role="listbox"], [data-baseweb="popover"] [role="option"] {{background:{panel};color:{ink};}}
+    [data-baseweb="popover"] [role="option"]:hover {{background:{border};}}
+    .stApp [data-testid="stBaseButton-secondary"], .stApp [data-testid="stBaseButton-secondary"] p {{background:{panel};color:{ink} !important;border-color:{border};}}
+    .stApp button:disabled {{opacity:.65;}}
+    .stApp [data-testid="stExpander"] summary {{background:{panel};color:{ink};}}
+    .stApp [data-testid="stAlert"] [data-baseweb="notification"] {{background:{panel} !important;color:{ink} !important;border:1px solid {border};}}
+    .stApp [data-testid="stAlert"] p {{color:{ink} !important;}}
+    .stApp [data-testid="stAlert"] [data-baseweb="notification"]:has([data-testid="stAlertContentInfo"]) {{background:{'#142b48' if dark else '#eaf2ff'} !important;}}
+    .stApp [data-testid="stAlert"] [data-baseweb="notification"]:has([data-testid="stAlertContentSuccess"]) {{background:{'#12382f' if dark else '#e8f8ef'} !important;}}
+    .stApp .imt-banner-info {{background:{'#142b48' if dark else '#eef6ff'};color:{ink};border-color:{border};}}
+    .stApp .imt-banner-ok {{background:{'#12382f' if dark else '#effaf1'};color:{'#8ce9bd' if dark else '#0f7a35'};border-color:{border};}}
+    .stApp [data-testid="stMarkdownContainer"] hr {{border-color:{border} !important;}}
+    .stApp [data-testid="stMarkdownContainer"] code {{background:{panel};color:{ink};}}
+    .stApp [data-testid="stDataFrame"] {{border:1px solid {border};border-radius:8px;}}
     </style>''',unsafe_allow_html=True)
 
 

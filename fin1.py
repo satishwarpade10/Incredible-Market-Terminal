@@ -1013,14 +1013,31 @@ def render_latest_financial_news_tab(watchlist_tickers: Optional[List[str]] = No
 
     st.caption(f"Showing **{len(filtered)}** headlines")
 
+    dark = st.session_state.get("imt_dark", True)
+    link_color, ink, muted, border, badge_bg = (
+        ("#93c5fd", "#e6edf7", "#b6c5d8", "#29384d", "#20334b") if dark else
+        ("#174ea6", "#14243a", "#52647a", "#dbe3ec", "#e5edf7")
+    )
     for _, item in filtered.head(45).iterrows():
-        src_badge = f"`{item['Source']}`"
-        pub_txt = f" • *{item['Published']}*" if item.get("Published") else ""
-        if item.get("Link"):
-            st.markdown(f"{src_badge}{pub_txt}<br>[**{item['Headline']}**]({item['Link']})", unsafe_allow_html=True)
+        source = html.escape(str(item["Source"]))
+        published = html.escape(str(item.get("Published") or ""))
+        headline = html.escape(str(item["Headline"]))
+        url = str(item.get("Link") or "").strip()
+        if url.lower().startswith(("https://", "http://")):
+            safe_url = html.escape(url, quote=True)
+            title = (f'<a href="{safe_url}" target="_blank" rel="noopener noreferrer" '
+                     f'style="color:{link_color} !important;text-decoration:underline;">'
+                     f'<span style="color:{link_color} !important;">{headline}</span></a>')
         else:
-            st.markdown(f"{src_badge}{pub_txt}<br>**{item['Headline']}**", unsafe_allow_html=True)
-        st.markdown("<hr style='margin:0.45rem 0;border:none;border-top:1px solid #e2e8f0;'>", unsafe_allow_html=True)
+            title = f'<span style="color:{ink};">{headline}</span>'
+        st.markdown(
+            f'<div style="padding:8px 0 12px;border-bottom:1px solid {border};overflow-wrap:anywhere;">'
+            f'<div style="color:{muted};font-size:13px;margin-bottom:6px;">'
+            f'<span style="background:{badge_bg};color:{ink};padding:2px 7px;border-radius:5px;">{source}</span>'
+            f' &nbsp;{published}</div>'
+            f'<div style="font-size:16px;font-weight:600;line-height:1.5;">{title}</div></div>',
+            unsafe_allow_html=True,
+        )
 
 
 
@@ -1623,16 +1640,18 @@ def _scanner_display_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _direction_style(df: pd.DataFrame):
+    dark = st.session_state.get("imt_dark", True)
+    green, red, ink = ("#143b32", "#482832", "#e6edf7") if dark else ("#dff3e4", "#f8dddd", "#14213d")
     def style_row(row):
         _d = str(row.get("Direction", "")).upper()
         if _d in ("LONG", "SHORT"):
-            _c = "#dff3e4" if _d == "LONG" else "#f8dddd"
-            return [f"background-color: {_c}; color: #14213d"] * len(row)
+            _c = green if _d == "LONG" else red
+            return [f"background-color: {_c}; color: {ink}"] * len(row)
         raw = row.get("PreviousCandleChangePct", row.get("previous_candle_change_pct"))
         value = pd.to_numeric(pd.Series([raw]), errors="coerce").iloc[0]
-        color = "#dff3e4" if pd.notna(value) and value > 0 else ("#f8dddd" if pd.notna(value) and value < 0 else "")
-        return [f"background-color: {color}; color: #14213d" if color else ""] * len(row)
-    return df.style.apply(style_row, axis=1)
+        color = green if pd.notna(value) and value > 0 else (red if pd.notna(value) and value < 0 else "")
+        return [f"background-color: {color}; color: {ink}" if color else ""] * len(row)
+    return df.style.apply(style_row, axis=1).format(precision=2)
 
 _COMPACT_RENAME = {"TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
                    "Target2R": "T2", "RewardRisk": "R:R", "RiskPct": "Risk%", "TechnicalEvidence": "Why"}
@@ -1923,16 +1942,16 @@ def _render_recommendation_centre(module_key: str, candidate_frames: List[pd.Dat
             overflow: hidden !important;
         }
         div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details > summary {
-            background: #DDF7E9 !important;
-            color: #075B3B !important;
+            background: var(--imt-rec-bg, #DDF7E9) !important;
+            color: var(--imt-rec-ink, #075B3B) !important;
             font-weight: 700 !important;
             border-radius: 9px !important;
         }
         div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details > summary:hover {
-            background: #C7F0DA !important;
+            background: var(--imt-rec-hover, #C7F0DA) !important;
         }
         div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details[open] > summary {
-            background: #B7EBCF !important;
+            background: var(--imt-rec-hover, #B7EBCF) !important;
         }
         </style>
         """, unsafe_allow_html=True)

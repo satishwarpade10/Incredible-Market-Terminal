@@ -504,7 +504,8 @@ def render_live_price_table(tickers: Iterable[str], key: str = "live_prices",
         shown = df
         try:
             def _tone(v):
-                return "color:#059669" if v > 0 else ("color:#dc2626" if v < 0 else "")
+                dark = st.session_state.get("imt_dark", True)
+                return ("color:#34d6a3" if dark else "color:#059669") if v > 0 else (("color:#fb7185" if dark else "color:#dc2626") if v < 0 else "")
             sty = df.style
             shown = (sty.map if hasattr(sty, "map") else sty.applymap)(_tone, subset=["Chg", "Chg %"])
         except Exception:
