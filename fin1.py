@@ -1,0 +1,2186 @@
+import contextlib
+import io
+import html
+import logging
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, time
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote_plus
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import json
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+import yfinance as yf
+import os
+import angel_data
+import scanner_engine
+from precision_engine import enrich_candidates, backtest_signal_rules, walk_forward_holdout
+from PIL import Image as PILImage
+
+# Incredible Market Terminal branding (Render / Streamlit page title and favicon)
+APP_DIR = Path(__file__).resolve().parent
+IMT_LOGO_PATH = APP_DIR / "logo.png"
+try:
+    _imt_page_icon = PILImage.open(IMT_LOGO_PATH) if IMT_LOGO_PATH.exists() else "📈"
+except Exception:
+    _imt_page_icon = "📈"
+
+st.set_page_config(
+    page_title="Incredible Market Terminal",
+    page_icon=_imt_page_icon,
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+PAYMENT_API_BASE_URL = "https://imt-payment-api.onrender.com"
+IST = ZoneInfo("Asia/Kolkata")
+MARKET_OPEN = time(9, 15)
+MARKET_CLOSE = time(15, 30)
+
+DEFAULT_FNO_TICKERS: List[str] = [
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
+    "HINDUNILVR.NS", "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "KOTAKBANK.NS",
+    "LT.NS", "AXISBANK.NS", "ASIANPAINT.NS", "MARUTI.NS", "SUNPHARMA.NS",
+    "TITAN.NS", "ULTRACEMCO.NS", "BAJFINANCE.NS", "WIPRO.NS", "HCLTECH.NS",
+    "ONGC.NS", "NTPC.NS", "POWERGRID.NS", "M&M.NS", "JSWSTEEL.NS",
+    "TATASTEEL.NS", "ADANIENT.NS", "ADANIPORTS.NS", "COALINDIA.NS", "BPCL.NS",
+    "GRASIM.NS", "TECHM.NS", "HINDALCO.NS", "CIPLA.NS", "DRREDDY.NS",
+    "EICHERMOT.NS", "DIVISLAB.NS", "APOLLOHOSP.NS", "SBILIFE.NS", "HDFCLIFE.NS",
+    "BAJAJFINSV.NS", "HEROMOTOCO.NS", "BRITANNIA.NS", "INDUSINDBK.NS", "LTM.NS",
+    "ICICIPRULI.NS", "TRENT.NS", "BEL.NS", "HAL.NS", "IOC.NS",
+    "GAIL.NS", "BANKBARODA.NS", "PNB.NS", "CANBK.NS", "FEDERALBNK.NS",
+    "IDFCFIRSTB.NS", "AUBANK.NS", "CHOLAFIN.NS", "SHRIRAMFIN.NS", "MUTHOOTFIN.NS",
+    "RECLTD.NS", "PFC.NS", "IRCTC.NS", "TVSMOTOR.NS", "ASHOKLEY.NS",
+    "BOSCHLTD.NS", "MOTHERSON.NS", "BHARATFORG.NS", "BALKRISIND.NS", "MRF.NS",
+    "ZOMATO.NS", "JIOFIN.NS", "DLF.NS", "GODREJPROP.NS", "OBEROIRLTY.NS",
+    "PRESTIGE.NS", "PHNX.NS", "HAVELLS.NS", "VOLTAS.NS", "CROMPTON.NS",
+    "POLYCAB.NS", "PIIND.NS", "UPL.NS", "SRF.NS", "ASTRAL.NS",
+    "CUMMINSIND.NS", "SIEMENS.NS", "ABB.NS", "CGPOWER.NS", "BHEL.NS",
+    "LUPIN.NS", "AUROPHARMA.NS", "BIOCON.NS", "TORNTPHARM.NS", "ALKEM.NS",
+    "MAXHEALTH.NS", "FORTIS.NS", "SYNGENE.NS", "LAURUSLABS.NS", "GLENMARK.NS",
+    "ABCAPITAL.NS", "MANAPPURAM.NS", "LTF.NS", "LICHSGFIN.NS", "BANDHANBNK.NS",
+    "RBLBANK.NS", "CUB.NS", "INDUSTOWER.NS", "IDEA.NS", "TATACOMM.NS",
+    "PERSISTENT.NS", "COFORGE.NS", "MPHASIS.NS", "KPITTECH.NS", "TATAELXSI.NS",
+    "OFSS.NS", "INDIAMART.NS", "NAUKRI.NS", "NYKAA.NS", "POLICYBZR.NS",
+    "PAYTM.NS", "DELHIVERY.NS", "IRFC.NS", "RVNL.NS", "MAZDOCK.NS",
+    "COCHINSHIP.NS", "SOLARINDS.NS", "DEEPAKNTR.NS", "ATUL.NS", "AARTIIND.NS",
+    "CHAMBLFERT.NS", "COROMANDEL.NS", "GNFC.NS", "IGL.NS", "MGL.NS",
+    "PETRONET.NS", "HINDPETRO.NS", "NMDC.NS", "VEDL.NS", "NATIONALUM.NS",
+    "SAIL.NS", "JINDALSTEL.NS", "APLAPOLLO.NS", "DALBHARAT.NS", "SHREECEM.NS",
+    "RAMCOCEM.NS", "ACC.NS", "AMBUJACEM.NS", "JKCEMENT.NS", "DABUR.NS",
+    "MARICO.NS", "GODREJCP.NS", "COLPAL.NS", "TATACONSUM.NS", "VBL.NS",
+    "UNITDSPR.NS", "UBL.NS", "PAGEIND.NS", "MANYAVAR.NS", "ABFRL.NS",
+    "JUBLFOOD.NS", "DEVYANI.NS", "WESTLIFE.NS", "DMART.NS", "CONCOR.NS",
+    "INDIGO.NS", "DIXON.NS", "KAYNES.NS", "AMBER.NS",
+]
+DEFAULT_FNO_TICKERS = list(dict.fromkeys(DEFAULT_FNO_TICKERS))
+
+INDEX_TICKERS: List[str] = [
+    "^NSEI",
+    "^NSEBANK",
+    "^CNXFIN",
+    "^CNXMIDCP",
+    "^CNXIT",
+    "^CNXAUTO",
+    "^CNXPHARMA",
+    "^CNXFMCG",
+    "^CNXMETAL",
+]
+
+SWING_CANDIDATE_TICKERS: List[str] = list(dict.fromkeys(DEFAULT_FNO_TICKERS + [
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
+    "SBIN.NS", "BHARTIARTL.NS", "AXISBANK.NS", "LT.NS", "M&M.NS",
+    "SUNPHARMA.NS", "TITAN.NS", "TRENT.NS", "BEL.NS", "HAL.NS",
+    "PERSISTENT.NS", "COFORGE.NS", "KPITTECH.NS", "DIXON.NS", "KAYNES.NS",
+    "TVSMOTOR.NS", "EICHERMOT.NS", "CHOLAFIN.NS", "SHRIRAMFIN.NS", "RECLTD.NS",
+    "PFC.NS", "RVNL.NS", "MAZDOCK.NS", "INDIGO.NS", "MAXHEALTH.NS",
+    "POLYCAB.NS", "SIEMENS.NS", "ABB.NS", "CGPOWER.NS", "JINDALSTEL.NS",
+]))
+
+INVESTMENT_CANDIDATE_TICKERS: List[str] = list(dict.fromkeys(DEFAULT_FNO_TICKERS + [
+    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
+    "HINDUNILVR.NS", "ITC.NS", "BHARTIARTL.NS", "KOTAKBANK.NS", "LT.NS",
+    "SUNPHARMA.NS", "TITAN.NS", "ASIANPAINT.NS", "MARUTI.NS", "ULTRACEMCO.NS",
+    "HCLTECH.NS", "POWERGRID.NS", "NTPC.NS", "COALINDIA.NS", "PIDILITIND.NS",
+    "BAJFINANCE.NS", "SBILIFE.NS", "HDFCLIFE.NS", "BRITANNIA.NS", "DABUR.NS",
+    "TRENT.NS", "DMART.NS", "SIEMENS.NS", "ABB.NS", "CUMMINSIND.NS",
+]))
+
+TIMEFRAME_SPECS: List[Tuple[str, str, str]] = [
+    ("1mo", "5y", "Run Monthly Scanner"),
+    ("1w", "3y", "Run Weekly Scanner"),
+    ("1d", "1y", "Run Day Scanner"),
+    ("30m", "30d", "Run 30min Scanner"),
+    ("5m", "5d", "Run 5min Scanner"),
+]
+
+
+PAID_FNO_TIMEFRAMES = ["5m", "10m", "15m", "30m", "1h", "4h", "1d", "1w", "1mo"]
+PAID_FNO_PERIODS = {"5m":"5d","10m":"5d","15m":"5d","30m":"30d","1h":"30d","4h":"30d","1d":"1y","1w":"3y","1mo":"5y"}
+
+def _resample_nse_intraday(df: pd.DataFrame, minutes: int) -> pd.DataFrame:
+    """Aggregate OHLCV into NSE session bars anchored at 09:15 IST."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["Open","High","Low","Close","Volume"])
+    work = _normalize_single_ohlcv(df)
+    work = work.between_time(MARKET_OPEN, MARKET_CLOSE, inclusive="left")
+    parts = []
+    for session_date, day in work.groupby(work.index.date):
+        start = pd.Timestamp(datetime.combine(session_date, MARKET_OPEN), tz=IST)
+        day = day[(day.index >= start) & (day.index < start + pd.Timedelta(minutes=375))]
+        if day.empty:
+            continue
+        bars = day.resample(
+            f"{int(minutes)}min", origin=start, label="left", closed="left"
+        ).agg({"Open":"first", "High":"max", "Low":"min", "Close":"last", "Volume":"sum"})
+        bars = bars.dropna(subset=["Open", "High", "Low", "Close"])
+        # Keep only bars that begin inside the NSE session. The final partial
+        # interval (e.g. 13:15 for 4h or 15:15 for 1h) includes the 15:25 bar,
+        # whose close is the official 15:30 session close.
+        bars = bars[(bars.index >= start) & (bars.index < start + pd.Timedelta(minutes=375))]
+        parts.append(bars)
+    return pd.concat(parts).sort_index() if parts else pd.DataFrame(columns=["Open","High","Low","Close","Volume"])
+
+def _fetch_paid_timeframe(tickers: List[str], timeframe: str) -> Dict[str, pd.DataFrame]:
+    if timeframe in {"10m","4h"}:
+        raw = fetch_batch_ohlcv(tickers, interval="5m", period="5d" if timeframe=="10m" else "30d")
+        mins = 10 if timeframe=="10m" else 240
+        return {t:_resample_nse_intraday(df, mins) for t,df in raw.items()}
+    source_interval = {"1h":"60m","1w":"1wk"}.get(timeframe, timeframe)
+    raw = fetch_batch_ohlcv(tickers, interval=source_interval, period=PAID_FNO_PERIODS[timeframe])
+    if timeframe in {"5m","15m","30m","1h"}:
+        mins = {"5m":5,"15m":15,"30m":30,"1h":60}[timeframe]
+        return {t:_resample_nse_intraday(df, mins) for t,df in raw.items()}
+    return raw
+
+SIGNAL_COLUMNS: List[str] = [
+    "Ticker",
+    "Timeframe",
+    "Timestamp",
+    "Pattern",
+    "Close",
+    "ConsolidationHigh",
+    "ConsolidationLow",
+    "ConsolRangePct",
+    "StopLoss",
+    "Target1R",
+    "Target2R",
+    "RiskPct",
+    "StructPos",
+    "Source",
+    "Direction",
+    "TechnicalScore",
+    "Grade",
+]
+
+OPEN_RSS_FEEDS: List[Tuple[str, str]] = [
+    ("Moneycontrol", "https://www.moneycontrol.com/rss/latestnews.xml"),
+    ("Moneycontrol", "https://www.moneycontrol.com/rss/marketreports.xml"),
+    ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
+    ("Business Standard", "https://www.business-standard.com/rss/finance-103.rss"),
+    ("Mint", "https://www.livemint.com/rss/markets"),
+    ("Mint", "https://www.livemint.com/rss/companies"),
+]
+
+
+@dataclass
+class ScannerConfig:
+    tickers: List[str] = field(default_factory=lambda: list(DEFAULT_FNO_TICKERS))
+    timeframe_periods: Dict[str, str] = field(
+        default_factory=lambda: {
+            "5m": "5d",
+            "30m": "30d",
+            "1d": "1y",
+            "1w": "3y",
+            "1mo": "5y",
+        }
+    )
+    consol_lookback: int = 10
+    bottom_lookback: int = 20
+    max_consolidation_range_pct: float = 8.0
+    batch_size: int = 40
+    latest_only: bool = True
+    recent_bars_fallback: int = 1
+    include_intraday_fallback: bool = True
+
+
+def _safe_concat(frames: Iterable[pd.DataFrame], columns: Optional[List[str]] = None) -> pd.DataFrame:
+    valid = [f for f in frames if f is not None and not f.empty]
+    if not valid:
+        return pd.DataFrame(columns=columns or SIGNAL_COLUMNS)
+    cleaned = [f.dropna(axis=1, how="all") for f in valid]
+    cleaned = [f for f in cleaned if not f.empty]
+    if not cleaned:
+        return pd.DataFrame(columns=columns or SIGNAL_COLUMNS)
+    out = pd.concat(cleaned, ignore_index=True)
+    if columns:
+        for col in columns:
+            if col not in out.columns:
+                out[col] = np.nan
+        out = out[columns]
+    return out
+
+
+def _normalize_single_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        out.columns = out.columns.get_level_values(0)
+
+    out = out.loc[:, ~out.columns.duplicated()]
+    required = ["Open", "High", "Low", "Close"]
+    for col in required:
+        if col not in out.columns:
+            return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+    if "Volume" not in out.columns:
+        out["Volume"] = 0.0
+
+    out = out[["Open", "High", "Low", "Close", "Volume"]].copy()
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out = out.dropna(subset=required)
+    if out.empty:
+        return out
+
+    idx = pd.to_datetime(out.index, errors="coerce")
+    valid_mask = ~idx.isna()
+    out = out.loc[valid_mask].copy()
+    idx = idx[valid_mask]
+
+    if getattr(idx, "tz", None) is None:
+        idx = idx.tz_localize("UTC").tz_convert(IST)
+    else:
+        idx = idx.tz_convert(IST)
+
+    out.index = idx
+    out = out.sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+    return out
+
+
+def _extract_ticker_slice(raw: pd.DataFrame, ticker: str, total_tickers: int) -> pd.DataFrame:
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        lvl0 = set(raw.columns.get_level_values(0))
+        lvl1 = set(raw.columns.get_level_values(1))
+        if ticker in lvl0:
+            return raw[ticker]
+        if ticker in lvl1:
+            return raw.xs(ticker, level=1, axis=1)
+        if total_tickers == 1:
+            return raw
+        return pd.DataFrame()
+
+    if total_tickers == 1:
+        return raw
+    return pd.DataFrame()
+
+
+def fetch_batch_ohlcv(
+    tickers: List[str],
+    interval: str,
+    period: str,
+    batch_size: int = 40,
+) -> Dict[str, pd.DataFrame]:
+    """Fetch Yahoo Finance OHLCV in resilient batches; skip failed batches safely."""
+    results: Dict[str, pd.DataFrame] = {}
+    clean_tickers = list(dict.fromkeys(
+        str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
+    ))
+    if not clean_tickers:
+        return results
+
+    # Angel One live data first (small batches only: Angel allows ~3 calls/sec,
+    # so big scans would be slow). Anything missing falls back to Yahoo below.
+    angel_limit = int(os.environ.get("ANGEL_BATCH_LIMIT", "60"))
+    if angel_data.is_enabled() and len(clean_tickers) <= angel_limit:
+        results.update(
+            angel_data.fetch_many(clean_tickers, interval, period, normalizer=_normalize_single_ohlcv)
+        )
+        clean_tickers = [t for t in clean_tickers if t not in results]
+        if not clean_tickers:
+            return results
+
+    batch_size = max(1, int(batch_size))
+    yf_logger = logging.getLogger("yfinance")
+    previous_level = yf_logger.level
+    yf_logger.setLevel(logging.CRITICAL)
+
+    try:
+        for i in range(0, len(clean_tickers), batch_size):
+            batch = clean_tickers[i:i + batch_size]
+            try:
+                stdout_buffer, stderr_buffer = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+                    raw = yf.download(
+                        tickers=" ".join(batch),
+                        period=period,
+                        interval=interval,
+                        group_by="ticker",
+                        threads=True,
+                        auto_adjust=False,
+                        progress=False,
+                        timeout=25,
+                    )
+            except Exception as exc:
+                logging.getLogger("imt.market_data").warning(
+                    "Yahoo Finance batch failed (%s, %s): %s", interval, ",".join(batch[:5]), exc
+                )
+                continue
+
+            if raw is None or raw.empty:
+                continue
+
+            for ticker in batch:
+                try:
+                    sliced = _extract_ticker_slice(raw, ticker, total_tickers=len(batch))
+                    normalized = _normalize_single_ohlcv(sliced)
+                    if not normalized.empty:
+                        results[ticker] = normalized
+                except Exception as exc:
+                    logging.getLogger("imt.market_data").warning(
+                        "Could not normalize %s market data: %s", ticker, exc
+                    )
+    finally:
+        yf_logger.setLevel(previous_level)
+
+    return results
+
+
+def _prepare_live_intraday_bars(
+    df: pd.DataFrame,
+    now_ist: Optional[datetime] = None,
+    include_fallback: bool = True,
+) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    now_ist = now_ist or datetime.now(IST)
+    session_df = df.between_time(MARKET_OPEN, MARKET_CLOSE, inclusive="both")
+    if session_df.empty:
+        session_df = df.copy()
+
+    today_str = now_ist.strftime("%Y-%m-%d")
+    today_bars = session_df[session_df.index.strftime("%Y-%m-%d") == today_str]
+
+    if not today_bars.empty and now_ist.weekday() < 5:
+        if now_ist.time() < MARKET_CLOSE:
+            eligible = today_bars[today_bars.index.time <= now_ist.time()]
+            if not eligible.empty:
+                return eligible.tail(1)
+        return today_bars.tail(1)
+
+    if not include_fallback:
+        return pd.DataFrame()
+
+    latest_date = session_df.index[-1].strftime("%Y-%m-%d")
+    latest_session_bars = session_df[session_df.index.strftime("%Y-%m-%d") == latest_date]
+    if latest_session_bars.empty:
+        return session_df.tail(1)
+    return latest_session_bars.tail(1)
+
+
+def _compute_pattern_signals(
+    ticker: str,
+    timeframe: str,
+    df: pd.DataFrame,
+    config: ScannerConfig,
+    candidate_indices: Optional[pd.DatetimeIndex] = None,
+    source_label: str = "live_scanner",
+) -> pd.DataFrame:
+    """Entry-candle scanner (scanner_engine.detect): strong candle out of a base/pullback,
+    pivot bounce/reclaim, candle <= 6%. Long and short, every timeframe."""
+    if df is None or len(df) < scanner_engine.MIN_BARS:
+        return pd.DataFrame(columns=SIGNAL_COLUMNS)
+    work = df.copy()
+    positions = None
+    if candidate_indices is not None:
+        common = work.index.intersection(candidate_indices)
+        positions = [int(p) for p in work.index.get_indexer(common) if p >= 0]
+        if not positions:
+            return pd.DataFrame(columns=SIGNAL_COLUMNS)
+    rows: List[dict] = []
+    for s in scanner_engine.detect(work, timeframe, positions=positions):
+        rows.append({
+            "Ticker": ticker, "Timeframe": timeframe,
+            "Timestamp": s["Timestamp_dt"].strftime("%Y-%m-%d %H:%M:%S %Z"),
+            "Pattern": s["Pattern"], "Close": s["Close"],
+            "ConsolidationHigh": s["ConsolidationHigh"], "ConsolidationLow": s["ConsolidationLow"],
+            "ConsolRangePct": s["ConsolRangePct"], "StopLoss": s["StopLoss"],
+            "Target1R": s["Target1R"], "Target2R": s["Target2R"], "RiskPct": s["RiskPct"],
+            "StructPos": s["StructPos"], "Source": source_label,
+            "Direction": s["Direction"], "TechnicalScore": s["TechnicalScore"], "Grade": s["Grade"],
+        })
+    return pd.DataFrame(rows, columns=SIGNAL_COLUMNS)
+
+
+def scan_timeframe_candles(
+    ohlcv_by_ticker: Dict[str, pd.DataFrame],
+    timeframe: str,
+    config: ScannerConfig,
+    latest_only: Optional[bool] = None,
+    now_ist: Optional[datetime] = None,
+) -> pd.DataFrame:
+    use_latest = config.latest_only if latest_only is None else latest_only
+    now_ist = now_ist or datetime.now(IST)
+    frames: List[pd.DataFrame] = []
+
+    for ticker, df in ohlcv_by_ticker.items():
+        if df is None or df.empty:
+            continue
+
+        if timeframe in {"5m", "30m"} and use_latest:
+            live_bar = _prepare_live_intraday_bars(
+                df,
+                now_ist=now_ist,
+                include_fallback=config.include_intraday_fallback,
+            )
+            if live_bar.empty:
+                continue
+            sig_df = _compute_pattern_signals(
+                ticker=ticker,
+                timeframe=timeframe,
+                df=df,
+                config=config,
+                candidate_indices=live_bar.index,
+                source_label="live_intraday",
+            )
+        elif use_latest:
+            cand_idx = df.index[-config.recent_bars_fallback :]
+            sig_df = _compute_pattern_signals(
+                ticker=ticker,
+                timeframe=timeframe,
+                df=df,
+                config=config,
+                candidate_indices=cand_idx,
+                source_label="latest_bar",
+            )
+        else:
+            sig_df = _compute_pattern_signals(
+                ticker=ticker,
+                timeframe=timeframe,
+                df=df,
+                config=config,
+                candidate_indices=None,
+                source_label="historical_scan",
+            )
+
+        if not sig_df.empty:
+            frames.append(sig_df)
+
+    return _safe_concat(frames, SIGNAL_COLUMNS)
+
+
+def attach_historical_scanner(
+    tabs: Dict[str, pd.DataFrame],
+    historical_scanner: Optional[Callable[[], pd.DataFrame]] = None,
+    historical_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, pd.DataFrame]:
+    hist = pd.DataFrame()
+    if historical_scanner is not None:
+        hist = historical_scanner()
+    elif historical_df is not None:
+        hist = historical_df.copy()
+
+    if hist is None or hist.empty:
+        tabs["historical"] = pd.DataFrame(columns=SIGNAL_COLUMNS)
+        return tabs
+
+    norm_hist = hist.copy()
+    if "Source" not in norm_hist.columns:
+        norm_hist["Source"] = "linked_historical_scanner"
+    if "Timeframe" not in norm_hist.columns:
+        norm_hist["Timeframe"] = "hist"
+
+    for col in SIGNAL_COLUMNS:
+        if col not in norm_hist.columns:
+            norm_hist[col] = np.nan
+    norm_hist = norm_hist[SIGNAL_COLUMNS]
+
+    tabs["historical"] = norm_hist
+    tabs["all"] = _safe_concat([tabs.get("all", pd.DataFrame()), norm_hist], SIGNAL_COLUMNS)
+    return tabs
+
+
+def run_single_timeframe_scan(
+    timeframe: str,
+    tickers: List[str],
+    latest_only: bool = True,
+    include_intraday_fallback: bool = True,
+    batch_size: int = 40,
+) -> pd.DataFrame:
+    period_map = dict(ScannerConfig().timeframe_periods)
+    period = period_map.get(timeframe, "1y")
+    cfg = ScannerConfig(
+        tickers=list(tickers),
+        timeframe_periods={timeframe: period},
+        batch_size=batch_size,
+        latest_only=latest_only,
+        include_intraday_fallback=include_intraday_fallback,
+    )
+    ohlcv_map = fetch_batch_ohlcv(
+        tickers=cfg.tickers,
+        interval=timeframe,
+        period=period,
+        batch_size=cfg.batch_size,
+    )
+    return scan_timeframe_candles(
+        ohlcv_by_ticker=ohlcv_map,
+        timeframe=timeframe,
+        config=cfg,
+        latest_only=cfg.latest_only,
+        now_ist=datetime.now(IST),
+    )
+
+
+def run_scanner(
+    config: Optional[ScannerConfig] = None,
+    uploaded_ref_df: Optional[pd.DataFrame] = None,
+    historical_scanner: Optional[Callable[[], pd.DataFrame]] = None,
+    historical_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, pd.DataFrame]:
+    cfg = config or ScannerConfig()
+    now_ist = datetime.now(IST)
+    tabs: Dict[str, pd.DataFrame] = {}
+
+    for tf, period in cfg.timeframe_periods.items():
+        ohlcv_map = fetch_batch_ohlcv(
+            tickers=cfg.tickers,
+            interval=tf,
+            period=period,
+            batch_size=cfg.batch_size,
+        )
+        tabs[tf] = scan_timeframe_candles(
+            ohlcv_by_ticker=ohlcv_map,
+            timeframe=tf,
+            config=cfg,
+            latest_only=cfg.latest_only,
+            now_ist=now_ist,
+        )
+
+    if uploaded_ref_df is not None and not uploaded_ref_df.empty:
+        ref_copy = uploaded_ref_df.copy()
+        if "Source" not in ref_copy.columns:
+            ref_copy["Source"] = "uploaded_ref"
+        for col in SIGNAL_COLUMNS:
+            if col not in ref_copy.columns:
+                ref_copy[col] = np.nan
+        tabs["uploaded_ref"] = ref_copy[SIGNAL_COLUMNS]
+    else:
+        tabs["uploaded_ref"] = pd.DataFrame(columns=SIGNAL_COLUMNS)
+
+    tabs["all"] = _safe_concat([tabs[tf] for tf in cfg.timeframe_periods], SIGNAL_COLUMNS)
+
+    return attach_historical_scanner(
+        tabs=tabs,
+        historical_scanner=historical_scanner,
+        historical_df=historical_df,
+    )
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _cached_single_tf_scan(
+    timeframe: str,
+    tickers_tuple: tuple,
+    latest_only: bool,
+    include_fallback: bool,
+) -> pd.DataFrame:
+    return run_single_timeframe_scan(
+        timeframe=timeframe,
+        tickers=list(tickers_tuple),
+        latest_only=latest_only,
+        include_intraday_fallback=include_fallback,
+    )
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_realtime_stock_chart_data(ticker: str, interval: str = "5m", period: str = "5d") -> pd.DataFrame:
+    if interval not in PAID_FNO_TIMEFRAMES:
+        angel_df = angel_data.fetch_ohlcv(ticker, interval, period, normalizer=_normalize_single_ohlcv)
+        if angel_df is not None and not angel_df.empty:
+            return angel_df
+    yf_logger = logging.getLogger("yfinance")
+    prev = yf_logger.level
+    yf_logger.setLevel(logging.CRITICAL)
+    try:
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            # Reuse the same NSE-session-aligned timeframe builder as the scanners.
+            if interval in PAID_FNO_TIMEFRAMES:
+                mapped = _fetch_paid_timeframe([ticker], interval)
+                return mapped.get(ticker, pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"]))
+            raw = yf.download(
+                tickers=ticker,
+                period=period,
+                interval=interval,
+                auto_adjust=False,
+                progress=False,
+                threads=False,
+            )
+        return _normalize_single_ohlcv(raw)
+    except Exception as exc:
+        logging.getLogger("imt.market_data").warning(
+            "Chart data request failed for %s (%s, %s): %s", ticker, interval, period, exc
+        )
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+    finally:
+        yf_logger.setLevel(prev)
+
+
+def render_realtime_stock_chart(
+    ticker: str,
+    interval: str = "5m",
+    period: str = "5d",
+    stop_loss: Optional[float] = None,
+    target_1r: Optional[float] = None,
+    target_2r: Optional[float] = None,
+) -> None:
+    df = fetch_realtime_stock_chart_data(ticker=ticker, interval=interval, period=period)
+    if df.empty:
+        st.warning(f"No real-time OHLC bars returned for {ticker} ({interval}).")
+        return
+
+    latest_close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) > 1 else latest_close
+    pct_change = ((latest_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
+    bar_stamp = pd.Timestamp(df.index[-1])
+    if bar_stamp.tzinfo is None:
+        bar_stamp = bar_stamp.tz_localize(IST)
+    else:
+        bar_stamp = bar_stamp.tz_convert(IST)
+    last_bar_time = bar_stamp.strftime("%d %b %Y, %H:%M:%S IST")
+
+    # Two-column metric layout remains readable on narrow mobile screens.
+    m1, m2 = st.columns(2)
+    m1.metric("Stock", ticker)
+    m2.metric("Last Traded / Bar Close", f"₹{latest_close:,.2f}", f"{pct_change:+.2f}%")
+    m3, m4 = st.columns(2)
+    m3.metric("Chart Interval", interval)
+    m4.metric("Lookback Window", period)
+    st.markdown("**Latest Bar Timestamp (IST)**")
+    st.code(last_bar_time, language=None)
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.05,
+        row_heights=[0.74, 0.26],
+    )
+
+    fig.add_trace(
+        go.Candlestick(
+            x=df.index,
+            open=df["Open"],
+            high=df["High"],
+            low=df["Low"],
+            close=df["Close"],
+            name=f"{ticker} ({interval})",
+            increasing_line_color="#059669",
+            increasing_fillcolor="#10b981",
+            decreasing_line_color="#dc2626",
+            decreasing_fillcolor="#ef4444",
+        ),
+        row=1,
+        col=1,
+    )
+
+    vol_colors = [
+        "#10b981" if float(c) >= float(o) else "#ef4444"
+        for o, c in zip(df["Open"], df["Close"])
+    ]
+    fig.add_trace(
+        go.Bar(
+            x=df.index,
+            y=df["Volume"],
+            name="Volume",
+            marker_color=vol_colors,
+            opacity=0.65,
+        ),
+        row=2,
+        col=1,
+    )
+
+    if stop_loss is not None and np.isfinite(stop_loss):
+        fig.add_hline(
+            y=float(stop_loss),
+            line_dash="dash",
+            line_color="#dc2626",
+            annotation_text=f"SL ₹{float(stop_loss):,.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+    if target_1r is not None and np.isfinite(target_1r):
+        fig.add_hline(
+            y=float(target_1r),
+            line_dash="dot",
+            line_color="#2563eb",
+            annotation_text=f"1R ₹{float(target_1r):,.2f}",
+            annotation_position="top left",
+            row=1,
+            col=1,
+        )
+    if target_2r is not None and np.isfinite(target_2r):
+        fig.add_hline(
+            y=float(target_2r),
+            line_dash="dashdot",
+            line_color="#059669",
+            annotation_text=f"2R ₹{float(target_2r):,.2f}",
+            annotation_position="bottom left",
+            row=1,
+            col=1,
+        )
+
+    fig.update_layout(
+        title=f"Latest Available Chart — {ticker} ({interval})",
+        height=500,
+        xaxis_rangeslider_visible=False,
+        template="plotly_white",
+        hovermode="x unified",
+        margin=dict(l=12, r=12, t=50, b=12),
+    )
+    fig.update_yaxes(title_text="Price (₹)", row=1, col=1)
+    fig.update_yaxes(title_text="Volume", row=2, col=1)
+
+    st.plotly_chart(fig, width='stretch')
+
+
+def _clean_text(raw_text: str) -> str:
+    return re.sub(r"\s+", " ", (raw_text or "")).strip()
+
+
+def _parse_rss_items(xml_text: str, source_name: str, limit: int = 20) -> List[dict]:
+    items: List[dict] = []
+    if not xml_text:
+        return items
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return items
+
+    channel_items = root.findall(".//item")
+    if not channel_items:
+        channel_items = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+
+    for entry in channel_items[:limit]:
+        title_el = entry.find("title")
+        if title_el is None:
+            title_el = entry.find("{http://www.w3.org/2005/Atom}title")
+        title = _clean_text(title_el.text or "") if title_el is not None else ""
+
+        link = ""
+        link_el = entry.find("link")
+        if link_el is not None:
+            link = _clean_text(link_el.text or link_el.attrib.get("href") or "")
+        if not link:
+            atom_link = entry.find("{http://www.w3.org/2005/Atom}link")
+            if atom_link is not None:
+                link = _clean_text(atom_link.attrib.get("href") or "")
+
+        pub_el = entry.find("pubDate")
+        if pub_el is None:
+            pub_el = entry.find("{http://www.w3.org/2005/Atom}updated")
+        pub_raw = _clean_text(pub_el.text or "") if pub_el is not None else ""
+        published_str = pub_raw
+        sort_ts = 0.0
+        if pub_raw:
+            try:
+                dt_obj = parsedate_to_datetime(pub_raw)
+                if dt_obj.tzinfo is None:
+                    dt_obj = dt_obj.replace(tzinfo=IST)
+                else:
+                    dt_obj = dt_obj.astimezone(IST)
+                published_str = dt_obj.strftime("%d %b %Y, %I:%M %p IST")
+                sort_ts = dt_obj.timestamp()
+            except Exception:
+                pass
+
+        if title:
+            items.append(
+                {
+                    "Source": source_name,
+                    "Headline": title,
+                    "Published": published_str,
+                    "Link": link,
+                    "_ts": sort_ts,
+                }
+            )
+    return items
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_open_financial_news(watchlist_tickers: Tuple[str, ...] = ()) -> pd.DataFrame:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
+    rows: List[dict] = []
+
+    for src_name, feed_url in OPEN_RSS_FEEDS:
+        try:
+            resp = requests.get(feed_url, headers=headers, timeout=8)
+            if resp.ok and resp.text:
+                rows.extend(_parse_rss_items(resp.text, src_name, limit=18))
+        except Exception:
+            continue
+
+    gnews_queries = [
+        ("Market News (Open)", "Indian stock market NSE Nifty Sensex"),
+        ("Business & Economy", "RBI SEBI corporate earnings India"),
+    ]
+    for src_label, q in gnews_queries:
+        g_url = f"https://news.google.com/rss/search?q={quote_plus(q)}&hl=en-IN&gl=IN&ceid=IN:en"
+        try:
+            resp = requests.get(g_url, headers=headers, timeout=8)
+            if resp.ok and resp.text:
+                rows.extend(_parse_rss_items(resp.text, src_label, limit=15))
+        except Exception:
+            continue
+
+    yf_logger = logging.getLogger("yfinance")
+    prev = yf_logger.level
+    yf_logger.setLevel(logging.CRITICAL)
+    try:
+        for tkr in list(watchlist_tickers)[:8]:
+            try:
+                news_list = yf.Ticker(tkr).news or []
+                for n in news_list[:4]:
+                    content = n.get("content", n) if isinstance(n, dict) else {}
+                    headline = _clean_text(content.get("title") or n.get("title") or "")
+                    url = _clean_text(
+                        (content.get("canonicalUrl") or {}).get("url")
+                        or (content.get("clickThroughUrl") or {}).get("url")
+                        or n.get("link")
+                        or ""
+                    )
+                    pub_date = _clean_text(content.get("pubDate") or "")
+                    if headline:
+                        rows.append(
+                            {
+                                "Source": f"Yahoo Finance ({tkr.replace('.NS', '')})",
+                                "Headline": headline,
+                                "Published": pub_date or "Latest",
+                                "Link": url,
+                                "_ts": 0.0,
+                            }
+                        )
+            except Exception:
+                continue
+    finally:
+        yf_logger.setLevel(prev)
+
+    if not rows:
+        return pd.DataFrame(columns=["Source", "Headline", "Published", "Link"])
+
+    df_news = pd.DataFrame(rows).drop_duplicates(subset=["Headline"]).reset_index(drop=True)
+    df_news = df_news.sort_values(by=["_ts"], ascending=False).drop(columns=["_ts"]).reset_index(drop=True)
+    return df_news
+
+
+def render_latest_financial_news_tab(watchlist_tickers: Optional[List[str]] = None) -> None:
+    st.markdown("### Latest Financial News")
+    st.caption(
+        "Automatically fetched from open public feeds: **Moneycontrol**, **Business Standard**, **Mint**, and **Yahoo Finance**."
+    )
+
+    c_btn, c_src, c_q = st.columns([1.2, 1.5, 2.3])
+    with c_btn:
+        if st.button("Refresh News", type="primary", key="news_refresh_btn"):
+            fetch_open_financial_news.clear()
+
+    tickers_tuple = tuple(watchlist_tickers or DEFAULT_FNO_TICKERS[:8])
+    with st.spinner("Fetching latest financial headlines..."):
+        news_df = fetch_open_financial_news(tickers_tuple)
+
+    if news_df.empty:
+        st.info("No headlines could be retrieved right now. Click **Refresh News** to retry.")
+        return
+
+    with c_src:
+        sources = ["All Sources"] + sorted(news_df["Source"].unique().tolist())
+        selected_source = st.selectbox("Source", sources, key="news_source_filter")
+
+    with c_q:
+        search_query = st.text_input(
+            "Filter by stock / keyword",
+            value="",
+            placeholder="e.g. RELIANCE, Nifty, RBI, Bank...",
+            key="news_search_input",
+        ).strip().lower()
+
+    filtered = news_df.copy()
+    if selected_source != "All Sources":
+        filtered = filtered[filtered["Source"] == selected_source]
+    if search_query:
+        filtered = filtered[
+            filtered["Headline"].str.lower().str.contains(search_query, na=False)
+            | filtered["Source"].str.lower().str.contains(search_query, na=False)
+        ]
+
+    st.caption(f"Showing **{len(filtered)}** headlines")
+
+    for _, item in filtered.head(45).iterrows():
+        src_badge = f"`{item['Source']}`"
+        pub_txt = f" • *{item['Published']}*" if item.get("Published") else ""
+        if item.get("Link"):
+            st.markdown(f"{src_badge}{pub_txt}<br>[**{item['Headline']}**]({item['Link']})", unsafe_allow_html=True)
+        else:
+            st.markdown(f"{src_badge}{pub_txt}<br>**{item['Headline']}**", unsafe_allow_html=True)
+        st.markdown("<hr style='margin:0.45rem 0;border:none;border-top:1px solid #e2e8f0;'>", unsafe_allow_html=True)
+
+
+
+def render_daily_scanner_tab() -> None:
+    now_ist = datetime.now(IST)
+
+    if "daily_scan_results" not in st.session_state:
+        st.session_state["daily_scan_results"] = {}
+
+    st.markdown("### Daily Multi-Timeframe Scanner")
+    st.caption(
+        f"IST Clock: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')} "
+        "• Select one timeframe to run the scanner"
+    )
+
+    c1, c2, c3 = st.columns([2, 1.3, 1.3])
+
+    with c1:
+        max_tickers = st.slider(
+            "Tickers to scan (lower = faster)",
+            min_value=10,
+            max_value=len(DEFAULT_FNO_TICKERS),
+            value=min(60, len(DEFAULT_FNO_TICKERS)),
+            step=10,
+            key="daily_max_tickers",
+        )
+
+    with c2:
+        latest_only = st.checkbox(
+            "Latest bar / live intraday only",
+            value=True,
+            key="daily_latest_only",
+        )
+
+    with c3:
+        include_fallback = st.checkbox(
+            "Fallback when market closed",
+            value=True,
+            key="daily_fallback",
+        )
+
+    selected_tickers = tuple(DEFAULT_FNO_TICKERS[:max_tickers])
+
+    # ONE TIMEFRAME SELECTOR
+    timeframe_labels = {
+        "Monthly": "1mo",
+        "Weekly": "1w",
+        "Daily": "1d",
+        "30 Minutes": "30m",
+        "5 Minutes": "5m",
+    }
+
+    selected_label = st.selectbox(
+        "Select Scanner Timeframe",
+        options=list(timeframe_labels.keys()),
+        index=2,
+        key="daily_timeframe_selector",
+    )
+
+    selected_tf = timeframe_labels[selected_label]
+
+    st.caption(f"Selected scanner: {selected_label}")
+
+    # Automatically scan when timeframe or scanner settings change
+    scan_signature = (
+        selected_tf,
+        selected_tickers,
+        latest_only,
+        include_fallback,
+    )
+
+    previous_signature = st.session_state.get(
+        "daily_scan_signature"
+    )
+
+    if previous_signature != scan_signature:
+
+        try:
+            with st.spinner(
+                f"Scanning {len(selected_tickers)} F&O stocks "
+                f"on {selected_label} timeframe..."
+            ):
+                tf_df = _cached_single_tf_scan(
+                    selected_tf,
+                    selected_tickers,
+                    latest_only,
+                    include_fallback,
+                )
+
+            st.session_state["daily_scan_results"][selected_tf] = tf_df
+            st.session_state["daily_scan_signature"] = scan_signature
+
+            st.success(
+                f"{selected_label} scanner completed successfully."
+            )
+
+        except Exception as error:
+            st.error(f"Scanner failed: {error}")
+            return
+
+    results_map = st.session_state["daily_scan_results"]
+
+    df_view = results_map.get(
+        selected_tf,
+        pd.DataFrame(columns=SIGNAL_COLUMNS),
+    )
+
+    # RESULTS FROM THE SAME SELECTED TIMEFRAME
+    total_sigs = len(df_view)
+
+    breakout_cnt = (
+        int(df_view["StructPos"].isin(["BreakoutAboveConsol", "BreakdownBelowConsol"]).sum())
+        if total_sigs else 0
+    )
+
+    avg_risk = (
+        float(df_view["RiskPct"].mean())
+        if total_sigs else 0.0
+    )
+
+    unique_stocks = (
+        int(df_view["Ticker"].nunique())
+        if total_sigs else 0
+    )
+
+    k1, k2, k3, k4 = st.columns(4)
+
+    k1.metric("Shortlisted Signals", total_sigs)
+    k2.metric("Unique Stocks", unique_stocks)
+    k3.metric("Breakout Above Consol", breakout_cnt)
+    k4.metric("Avg Risk %", f"{avg_risk:.2f}%")
+
+    if df_view.empty:
+        st.warning(
+            f"No matching signals found on {selected_label} timeframe."
+        )
+        return
+
+    st.subheader(f"{selected_label} Scanner Results")
+
+    st.dataframe(
+        df_view,
+        width='stretch',
+        hide_index=True,
+    )
+
+    st.download_button(
+        f"Download {selected_label} Signals CSV",
+        df_view.to_csv(index=False).encode("utf-8"),
+        file_name=f"daily_scanner_{selected_tf}_signals.csv",
+        mime="text/csv",
+        key=f"daily_download_{selected_tf}",
+    )
+
+    # REAL-TIME STOCK CHART
+    st.markdown("---")
+    st.markdown("#### Real-Time Shortlisted Stock Chart")
+
+    shortlisted_options = [
+        f"{r['Ticker']} — {r['Pattern']} (Close ₹{r['Close']})"
+        for _, r in df_view.iterrows()
+    ]
+
+    picked_idx = st.selectbox(
+        "Select shortlisted stock",
+        options=list(range(len(shortlisted_options))),
+        format_func=lambda i: shortlisted_options[i],
+        key=f"rt_chart_pick_{selected_tf}",
+    )
+
+    picked_row = df_view.iloc[picked_idx]
+
+    rt_interval_default = (
+        "5m" if selected_tf in {"5m", "30m"} else "15m"
+    )
+
+    rt_period_default = (
+        "5d" if selected_tf in {"5m", "30m"} else "1mo"
+    )
+
+    chart_intervals = ["1m", "5m", "15m", "30m", "1h", "1d"]
+    chart_periods = ["1d", "5d", "1mo", "3mo", "6mo", "1y"]
+
+    c_int, c_per = st.columns(2)
+
+    with c_int:
+        rt_interval = st.selectbox(
+            "Real-time chart interval",
+            options=chart_intervals,
+            index=chart_intervals.index(rt_interval_default),
+            key=f"rt_interval_{selected_tf}",
+        )
+
+    with c_per:
+        rt_period = st.selectbox(
+            "Real-time lookback window",
+            options=chart_periods,
+            index=chart_periods.index(rt_period_default),
+            key=f"rt_period_{selected_tf}",
+        )
+
+    render_realtime_stock_chart(
+        ticker=str(picked_row["Ticker"]),
+        interval=rt_interval,
+        period=rt_period,
+        stop_loss=picked_row.get("StopLoss"),
+        target_1r=picked_row.get("Target1R"),
+        target_2r=picked_row.get("Target2R"),
+    )
+
+
+
+# =========================================================
+# SUBSCRIPTION GATE & PAID TABS
+# =========================================================
+
+def _ensure_subscription_state() -> None:
+    if "paid_subscriptions" not in st.session_state:
+        st.session_state["paid_subscriptions"] = {
+            "fno_index": {"active": False, "plan": None},
+            "swing": {"active": False, "plan": None},
+            "investment": {"active": False, "plan": None},
+        }
+
+
+
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _fetch_plan_catalogue() -> dict:
+    """Read plan prices (in paise) from the payment API so checkout shows the real price."""
+    try:
+        rr = requests.get(f"{PAYMENT_API_BASE_URL}/plans", timeout=10)
+        if rr.ok:
+            return rr.json() or {}
+    except requests.RequestException:
+        pass
+    return {}
+
+
+def _lookup_plan(plan_id: str, checkout: dict) -> dict:
+    plan = dict(_fetch_plan_catalogue().get(plan_id) or {})
+    plan["name"] = str(checkout.get("plan_name") or plan.get("name") or plan_id)
+    return plan
+
+
+def _open_checkout(plan_id: str, plan_name: str, price_label: str) -> None:
+    """'Subscribe Now' opens the in-app order-summary page (same flow as the education site)."""
+    st.session_state["imt_checkout"] = {
+        "plan_id": plan_id, "plan_name": plan_name, "price_label": price_label,
+    }
+
+
+def render_checkout_page(checkout: dict, id_token) -> None:
+    """Order-summary page. Razorpay opens from this site, the approved origin."""
+    plan_id = checkout.get("plan_id")
+    plan = _lookup_plan(plan_id, checkout)
+    amount_paise = plan.get("amount") or 0
+    if not id_token:
+        st.warning("Please sign in to continue to checkout.")
+        if st.button("← Back to Home Page", key="imt_checkout_return_nosignin"):
+            st.session_state.pop("imt_checkout", None)
+            st.rerun()
+        return
+    amount_display = f"₹{int(amount_paise) / 100:,.2f}" if amount_paise else str(checkout.get("price_label") or "")
+
+    st.markdown(r"""
+<style>
+.block-container{padding-top:1.2rem !important;}
+.ck-card{background:#fff;border:1px solid #e2e8f0;border-radius:22px;padding:26px 24px;
+ box-shadow:0 16px 45px rgba(15,23,42,.07);max-width:640px;margin:0 auto 16px;}
+.ck-eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:1.4px;color:#0f8a70;font-weight:800;}
+.ck-card h1{font-size:28px;line-height:1.15;letter-spacing:-1px;margin:10px 0;color:#122033;padding:0;}
+.ck-card p{color:#64748b;line-height:1.65;margin:0;}
+.ck-feat{display:flex;gap:12px;align-items:flex-start;color:#475569;font-size:14px;margin-top:15px;}
+.ck-tick{width:24px;height:24px;flex:none;border-radius:50%;background:#e7f7f1;color:#047857;
+ display:flex;align-items:center;justify-content:center;font-weight:800;}
+</style>
+<div class="imt-ck-start"></div>
+<div class="ck-card">
+ <div class="ck-eyebrow">Secure payment</div>
+ <h1>Complete your subscription</h1>
+ <p>You are one step away from accessing your market terminal modules. Payments are securely processed by Razorpay. Your access is enabled only after payment verification.</p>
+ <div class="ck-feat"><span class="ck-tick">✓</span><span>Secure payment processing by Razorpay</span></div>
+ <div class="ck-feat"><span class="ck-tick">✓</span><span>UPI, Net Banking, cards and other methods available when enabled on your Razorpay account</span></div>
+ <div class="ck-feat"><span class="ck-tick">✓</span><span>Your subscription is activated after server-side payment verification</span></div>
+</div>
+""", unsafe_allow_html=True)
+
+    # Always open the new page at the top.
+    components.html(
+        "<script>try{var d=window.parent.document;"
+        "var m=d.querySelector('section.main')||d.querySelector('.stMain');"
+        "if(m){m.scrollTo(0,0);}window.parent.scrollTo(0,0);}catch(e){}</script>",
+        height=0)
+
+    cfg = {
+        "api_base": PAYMENT_API_BASE_URL,
+        "plan_id": plan_id,
+        "id_token": id_token,
+        "plan_name": str(plan.get("name") or plan_id),
+        "amount_display": amount_display,
+    }
+    cfg_json = json.dumps(cfg, ensure_ascii=False).replace("</", "<\\/")
+    page = r"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:2px;font-family:Inter,Arial,Helvetica,sans-serif;color:#122033;background:transparent}
+.card{max-width:640px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:22px;padding:24px;box-shadow:0 16px 45px rgba(15,23,42,.07)}
+h2{font-size:19px;margin:0 0 18px}
+.plan{border:1px solid #e5eaf0;background:#f8fafc;border-radius:15px;padding:17px}
+.lbl{font-size:13px;color:#64748b}.name{font-weight:750;margin-top:5px}
+.price{font-size:32px;font-weight:850;letter-spacing:-.8px;color:#047857;margin-top:10px}
+.price small{font-size:13px;font-weight:600;color:#64748b;letter-spacing:0}
+.rule{height:1px;background:#edf1f5;margin:20px 0}
+.total{display:flex;justify-content:space-between;font-weight:700}
+.secure{font-size:13px;color:#718096;line-height:1.6;margin:16px 0}
+button{width:100%;border:0;border-radius:13px;padding:16px 18px;font-size:16px;font-weight:800;cursor:pointer}
+#pay{background:linear-gradient(135deg,#047857,#059669);color:#fff;box-shadow:0 8px 20px #05966933}
+#check{margin-top:10px;background:#eef5f3;color:#047857;border:1px solid #d7e9e2;font-size:14px;padding:13px}
+button:disabled{opacity:.6;cursor:wait}
+.status{display:none;margin-top:14px;border-radius:12px;padding:13px 14px;font-size:13px;line-height:1.5}
+.status.show{display:block}.info{background:#eff6ff;color:#1d4ed8}.error{background:#fff1f2;color:#be123c}.success{background:#ecfdf5;color:#047857}
+</style></head><body>
+<div class="card">
+<h2>Order summary</h2>
+<div class="plan"><div class="lbl">Selected plan</div><div class="name" id="pn"></div>
+<div class="price"><span id="pr"></span> <small>INR</small></div></div>
+<div class="rule"></div>
+<div class="total"><span>Total payable</span><span id="tt"></span></div>
+<p class="secure">🔒 Your payment details are handled by Razorpay. Do not close this page while payment confirmation is in progress.</p>
+<button id="pay" type="button">Pay securely with Razorpay</button>
+<button id="check" type="button">Check payment status</button>
+<div id="status" class="status info" aria-live="polite"></div>
+</div>
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+<script>
+const cfg = __CFG__;
+const pay=document.getElementById("pay"), check=document.getElementById("check"), box=document.getElementById("status");
+document.getElementById("pn").textContent=cfg.plan_name;
+document.getElementById("pr").textContent=cfg.amount_display;
+document.getElementById("tt").textContent=cfg.amount_display;
+let active=null, received=false, done=false;
+function show(m,k){box.textContent=m;box.className="status show "+k;}
+function confirmed(){
+  done=true;show("Payment confirmed and your subscription has been activated. Use “Back to Home Page” below, then press “Refresh subscription access”.","success");
+  pay.disabled=true;pay.textContent="Payment successful";check.style.display="none";
+}
+async function checkStatus(){
+  if(!active||!active.status_url){show("No payment has been started yet.","info");return;}
+  check.disabled=true;check.textContent="Checking…";
+  try{
+    const r=await fetch(active.status_url,{cache:"no-store"});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.detail||("Status check failed (HTTP "+r.status+")"));
+    if(d.status==="paid"){confirmed();return;}
+    if(d.status==="expired"){show("This checkout has expired. Return to the home page and start again. If you already paid, do not pay again until support checks it.","error");return;}
+    show("Payment is not confirmed yet. If you just paid, wait a few seconds and check again. Do not pay again while the status is pending.","info");
+  }catch(e){show("Could not check payment status: "+e.message,"error");}
+  finally{if(!done){check.disabled=false;check.textContent="Check payment status";}}
+}
+async function verify(res){
+  received=true;pay.disabled=true;pay.textContent="Verifying payment…";
+  show("Payment received. Verifying securely and activating your subscription…","info");
+  try{
+    const r=await fetch(active.verify_url,{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({razorpay_order_id:res.razorpay_order_id,razorpay_payment_id:res.razorpay_payment_id,razorpay_signature:res.razorpay_signature})});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.detail||("Verification failed (HTTP "+r.status+")"));
+    confirmed();
+  }catch(e){
+    show("Payment may have been received, but confirmation is still pending. Do not pay again. Use “Check payment status” shortly. "+e.message,"error");
+    pay.textContent="Verification pending";check.disabled=false;
+  }
+}
+async function ensureOrder(){
+  if(active)return active;
+  const r=await fetch(cfg.api_base+"/create-order",{method:"POST",
+    headers:{"Content-Type":"application/json","Authorization":"Bearer "+cfg.id_token},
+    body:JSON.stringify({plan_id:cfg.plan_id})});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:"Could not create the order. Please try again.");
+  const c=d.checkout;
+  if(!c||!c.order_id||!c.key||!c.verify_url||!c.status_url)throw new Error("The payment API did not return the required checkout details.");
+  active=c;return c;
+}
+pay.addEventListener("click",async function(){
+  pay.disabled=true;pay.textContent="Preparing secure order…";show("Creating your order. Please wait.","info");
+  try{
+    const c=await ensureOrder();
+    if(typeof Razorpay==="undefined")throw new Error("Razorpay Checkout could not load. Please reload and try again.");
+    pay.textContent="Opening secure checkout…";
+    const rz=new Razorpay({
+      key:c.key,amount:c.amount,currency:c.currency,name:c.name,description:c.description,order_id:c.order_id,
+      handler:verify,
+      modal:{ondismiss:function(){
+        if(!received){pay.disabled=false;pay.textContent="Pay securely with Razorpay";}
+        show("Checkout closed. If you completed a payment, use “Check payment status” before trying again.","info");
+      }},
+      theme:{color:"#047857"},retry:{enabled:true},
+      /* Show every payment method up-front (UPI, cards, net banking, wallets)
+         instead of the single "PhonePe / More Options" shortcut screen. */
+      config:{display:{
+        blocks:{
+          upi:{name:"Pay via UPI",instruments:[{method:"upi"}]},
+          card:{name:"Cards",instruments:[{method:"card"}]},
+          netbanking:{name:"Net Banking",instruments:[{method:"netbanking"}]},
+          wallet:{name:"Wallets",instruments:[{method:"wallet"}]}
+        },
+        sequence:["block.upi","block.card","block.netbanking","block.wallet"],
+        preferences:{show_default_blocks:false}
+      }}
+    });
+    rz.on("payment.failed",function(ev){
+      const e=ev&&ev.error?ev.error:{};
+      received=false;pay.disabled=false;pay.textContent="Try payment again";
+      show("Payment was not completed: "+(e.description||e.reason||"Please choose another payment method."),"error");
+    });
+    rz.open();
+  }catch(e){
+    show(e.message||"Unable to start checkout. Please try again.","error");
+    pay.disabled=false;pay.textContent="Pay securely with Razorpay";
+  }
+});
+check.addEventListener("click",checkStatus);
+document.addEventListener("visibilitychange",function(){if(!document.hidden&&active&&!done){checkStatus();}});
+</script></body></html>"""
+    components.html(page.replace("__CFG__", cfg_json), height=640, scrolling=True)
+
+    st.markdown("<div style='max-width:640px;margin:6px auto 0;text-align:center;color:#64748b;font-size:14px'>"
+                "Done here, or changed your mind?</div>", unsafe_allow_html=True)
+    if st.button("← Back to Home Page", key="imt_checkout_return", use_container_width=True):
+        st.session_state.pop("imt_checkout", None)
+        st.rerun()
+    st.caption("Incredible Market Terminal · Secure checkout")
+
+
+def _render_subscription_gate(
+    module_key: str,
+    title: str,
+    subtitle: str,
+    plans: List[Tuple[str, str, str]],
+) -> bool:
+    """Check module entitlement and provide a persistent hosted Razorpay checkout link."""
+    st.markdown(f"### {title}")
+    st.caption(subtitle)
+
+    auth_data = st.session_state.get("imt_firebase_auth")
+    if not auth_data:
+        st.info(
+            "Subscriber access required. Please sign in or create an account "
+            "using Email or Mobile OTP in the Subscriber Account section."
+        )
+        return False
+
+    if isinstance(auth_data, dict):
+        id_token = auth_data.get("idToken") or auth_data.get("id_token")
+    else:
+        id_token = getattr(auth_data, "idToken", None)
+
+    if not id_token:
+        st.error("Your secure login token is unavailable. Please sign in again.")
+        return False
+
+    headers = {"Authorization": f"Bearer {id_token}"}
+    plan_ids = {
+        "fno_index": ["fno_monthly", "fno_6months", "fno_annual"],
+        "swing": ["swing_monthly", "swing_6months", "swing_annual"],
+        "investment": ["investment_annual"],
+    }
+    pending_key = f"imt_pending_checkout_{module_key}"
+
+    try:
+        response = requests.get(
+            f"{PAYMENT_API_BASE_URL}/subscription-status",
+            headers=headers,
+            timeout=15,
+        )
+        if response.status_code == 401:
+            st.warning("Your secure login session needs refreshing. Please sign in again.")
+            if st.button("Retry subscription check", key=f"retry_subscription_check_{module_key}", width='stretch'):
+                st.rerun()
+            return False
+        response.raise_for_status()
+        status_data = response.json()
+    except requests.Timeout:
+        st.error("Subscription check timed out. Please try again in a moment.")
+        return False
+    except (requests.RequestException, ValueError) as exc:
+        st.error(f"Could not check subscription access: {exc}")
+        return False
+
+    if status_data.get("is_admin") is True:
+        st.session_state["imt_is_admin"] = True
+        st.session_state.pop(pending_key, None)
+        st.success("Administrator access verified. All paid modules are unlocked.")
+        return True
+    st.session_state["imt_is_admin"] = False
+
+    subscription = (status_data.get("subscriptions") or {}).get(module_key, {}) or {}
+    if subscription.get("active"):
+        st.session_state.pop(pending_key, None)
+        st.success("Your subscription is active. Scanner access is unlocked.")
+        expiry = subscription.get("expires_at")
+        if expiry:
+            st.caption(f"Access valid until: {expiry}")
+        return True
+
+    st.warning("An active subscription is required for this scanner.")
+    selected_plan_ids = plan_ids.get(module_key, [])
+    if not selected_plan_ids:
+        st.error("No payment plans are configured for this scanner.")
+        return False
+
+    cols = st.columns(max(1, len(plans)))
+    for idx, (plan_name, price_label, billing_note) in enumerate(plans):
+        plan_id = selected_plan_ids[idx] if idx < len(selected_plan_ids) else None
+        with cols[idx]:
+            st.markdown(
+                f'''
+                <div style="border:1px solid #dbe3ed;border-radius:16px;
+                padding:1.1rem;background:linear-gradient(145deg,#ffffff,#f5f8fc);
+                margin-bottom:.75rem;min-height:126px;
+                box-shadow:0 4px 14px rgba(15,23,42,.05);">
+                    <div style="font-weight:750;color:#0f172a;">{plan_name}</div>
+                    <div style="font-weight:850;font-size:1.4rem;color:#047857;margin:.4rem 0;">{price_label}</div>
+                    <div style="font-size:.84rem;color:#475569;line-height:1.45;">{billing_note}</div>
+                </div>
+                ''',
+                unsafe_allow_html=True,
+            )
+            if not plan_id:
+                continue
+            st.button(
+                "Subscribe Now",
+                key=f"subscribe_{module_key}_{plan_id}",
+                type="primary",
+                width='stretch',
+                on_click=_open_checkout,
+                args=(plan_id, plan_name, price_label),
+            )
+
+    st.caption("After payment, choose **Back to Home Page** and then select **Refresh subscription access**.")
+    if st.button("Refresh subscription access", key=f"refresh_subscription_{module_key}", width='stretch'):
+        st.rerun()
+    return False
+
+
+
+def _latest_completed_candle_stats(df: pd.DataFrame, timeframe: str) -> dict:
+    """Previous completed candle move; timestamps are rendered in IST.
+    Yahoo public data is not guaranteed real-time; freshness is explicitly labelled.
+    """
+    result = {"PreviousCandleMove": "Unavailable", "PreviousCandleChangePct": np.nan,
+              "PreviousCandlePoints": np.nan, "SignalCandleTimeIST": "Unavailable",
+              "DataAsOfIST": "Unavailable", "MarketDataStatus": "UNAVAILABLE"}
+    if df is None or df.empty or not {"Open", "Close"}.issubset(df.columns):
+        return result
+    d = df.dropna(subset=["Open", "Close"]).copy()
+    if d.empty: return result
+    idx = pd.DatetimeIndex(d.index)
+    if idx.tz is None: idx = idx.tz_localize(IST)
+    else: idx = idx.tz_convert(IST)
+    d.index = idx
+    now = pd.Timestamp.now(tz=IST)
+    mins = {"5m":5,"10m":10,"15m":15,"30m":30,"1h":60,"4h":240}.get(timeframe)
+    if mins:
+        completed = d[d.index + pd.Timedelta(minutes=mins) <= now]
+    elif timeframe in {"1d", "1w", "1mo"}:
+        # A daily/weekly/monthly bar is considered complete only after its session/period.
+        completed = d[d.index.date < now.date()] if timeframe == "1d" else d.iloc[:-1]
+    else: completed = d.iloc[:-1]
+    if len(completed) < 1: return result
+    row = completed.iloc[-1]
+    op, cl = float(row["Open"]), float(row["Close"])
+    pts = cl-op; pct = (pts/op*100.0) if op else np.nan
+    stamp = completed.index[-1]
+    result.update({"PreviousCandlePoints":round(pts,2),"PreviousCandleChangePct":round(pct,2) if np.isfinite(pct) else np.nan,
+        "PreviousCandleMove":f"{pts:+.2f} ({pct:+.2f}%)" if np.isfinite(pct) else "Unavailable",
+        "SignalCandleTimeIST":stamp.strftime("%d-%b-%Y %H:%M IST"),
+        "DataAsOfIST":idx[-1].strftime("%d-%b-%Y %H:%M IST")})
+    age = (now - idx[-1]).total_seconds()
+    result["MarketDataStatus"] = "DELAYED/STALE" if age > (900 if mins else 86400) else "LATEST AVAILABLE (NOT EXCHANGE-GUARANTEED LIVE)"
+    return result
+
+def _scanner_display_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Hide duplicate candle detail columns from tables.
+
+    PreviousCandleMove already contains both points and percentage. Keep the
+    numeric fields in the underlying data for ranking, recommendations and
+    green/red row styling; remove only their separate display columns.
+    """
+    if df is None:
+        return df
+    return df.drop(
+        columns=["PreviousCandlePoints", "PreviousCandleChangePct"],
+        errors="ignore",
+    )
+
+
+def _direction_style(df: pd.DataFrame):
+    def style_row(row):
+        _d = str(row.get("Direction", "")).upper()
+        if _d in ("LONG", "SHORT"):
+            _c = "#dff3e4" if _d == "LONG" else "#f8dddd"
+            return [f"background-color: {_c}"] * len(row)
+        raw = row.get("PreviousCandleChangePct", row.get("previous_candle_change_pct"))
+        value = pd.to_numeric(pd.Series([raw]), errors="coerce").iloc[0]
+        color = "#dff3e4" if pd.notna(value) and value > 0 else ("#f8dddd" if pd.notna(value) and value < 0 else "")
+        return [f"background-color: {color}" if color else ""] * len(row)
+    return df.style.apply(style_row, axis=1)
+
+_COMPACT_RENAME = {"TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
+                   "Target2R": "T2", "RewardRisk": "R:R", "RiskPct": "Risk%", "TechnicalEvidence": "Why"}
+_COMPACT_ORDER = ["Ticker", "Direction", "Timeframe", "Grade", "Score", "Entry", "SL", "T1", "T2",
+                  "R:R", "Risk%", "Qty", "Why"]
+
+
+def _compact_trade_view(df: pd.DataFrame, risk_amount: float) -> pd.DataFrame:
+    """Trade-plan view: what to buy/sell, where the stop and targets are, and how many shares
+    risk about `risk_amount` rupees if the stop is hit. Everything else lives under 'All details'."""
+    out = df.copy()
+    entry = pd.to_numeric(out.get("Close"), errors="coerce")
+    stop = pd.to_numeric(out.get("StopLoss"), errors="coerce")
+    per_share = (entry - stop).abs()
+    out["Qty"] = np.floor(risk_amount / per_share.where(per_share > 0)).astype("Int64")
+    out = out.rename(columns=_COMPACT_RENAME)
+    return out[[c for c in _COMPACT_ORDER if c in out.columns]]
+
+
+def _render_scan_table(df: pd.DataFrame, key: str) -> None:
+    """Compact, decision-ready table (A/B grades first) with the full column set one tap away."""
+    needed = {"Direction", "TechnicalScore", "StopLoss", "Close"}
+    if df is None or df.empty or not needed <= set(df.columns):
+        st.dataframe(_direction_style(_scanner_display_df(df)), width='stretch', hide_index=True)
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        ab_only = st.checkbox("Grade A/B only", value=True, key=f"{key}_ab_only")
+    with c2:
+        risk_amount = st.number_input("Risk per trade (\u20b9)", min_value=100, value=1000, step=100, key=f"{key}_risk")
+    view = df
+    if ab_only and "Grade" in df.columns:
+        view = df[df["Grade"].isin(["A", "B"])]
+        hidden = len(df) - len(view)
+        if view.empty:
+            st.info(f"No Grade A/B setups right now ({hidden} Grade C hidden). Untick the box to see them.")
+        elif hidden:
+            st.caption(f"{len(view)} shown, {hidden} lower-grade (C) hidden.")
+    if not view.empty:
+        st.dataframe(_direction_style(_compact_trade_view(view, float(risk_amount))), width='stretch', hide_index=True)
+        st.caption("Entry = signal candle close (place the order on the next bar). Qty = shares so a stop-out "
+                   "loses about your risk amount; round to lot size for F&O. Score is evidence, not win probability.")
+    with st.expander("All details (ATR, RSI, pivots, sector, news, fundamentals...)"):
+        st.dataframe(_direction_style(_scanner_display_df(df)), width='stretch', hide_index=True)
+
+
+def _format_ist_timestamp(value):
+    if value in (None, "", "Unavailable"): return value
+    try:
+        ts = pd.Timestamp(value)
+        if ts.tzinfo is None: ts = ts.tz_localize("UTC")
+        return ts.tz_convert(IST).strftime("%d-%b-%Y %H:%M:%S IST")
+    except Exception: return str(value)
+
+@st.cache_data(ttl=45, show_spinner=False)
+def _scan_custom_universe(
+    tickers_tuple: Tuple[str, ...],
+    interval: str = "1d",
+    period: str = "1y",
+    lookback_days: int = 20,
+    min_return_pct: Optional[float] = None,
+    max_return_pct: Optional[float] = None,
+    above_sma50: bool = False,
+    above_sma200: bool = False,
+    source_tag: str = "paid_scanner",
+    momentum_lookback_bars: Optional[int] = None,
+    legacy_snapshot: bool = False,
+) -> pd.DataFrame:
+    cfg = ScannerConfig(tickers=list(tickers_tuple), latest_only=True, recent_bars_fallback=1)
+    ohlcv_map = _fetch_paid_timeframe(list(tickers_tuple), interval) if interval in PAID_FNO_TIMEFRAMES else fetch_batch_ohlcv(list(tickers_tuple), interval=interval, period=period, batch_size=cfg.batch_size)
+    rows: List[dict] = []
+
+    # ---- new scanner engine (long + short, multi-timeframe) ---------------
+    use_new = (not legacy_snapshot) and ("investment" not in source_tag)
+    _intraday_tfs = {"5m", "10m", "15m", "30m"}
+    if "swing" in source_tag:
+        engine_kind = "swing"
+    elif "positional" in source_tag:
+        engine_kind = "positional"
+    elif "intraday" in source_tag:
+        engine_kind = "intraday"
+    else:  # index setups follow the chosen timeframe
+        engine_kind = "intraday" if interval in _intraday_tfs else "positional"
+    daily_bias: Dict[str, str] = {}
+    if use_new and engine_kind == "intraday" and interval in _intraday_tfs and ("fno" in source_tag or "index" in source_tag):
+        try:  # higher-timeframe confluence: daily trend direction
+            daily_bias = scanner_engine.daily_bias_map(
+                fetch_batch_ohlcv(list(tickers_tuple), interval="1d", period="1y", batch_size=cfg.batch_size))
+        except Exception:
+            daily_bias = {}
+
+    for tkr, df in ohlcv_map.items():
+        if use_new:  # closed candles only, so price/levels/signal all use the same bar
+            df = scanner_engine.completed_bars(df, interval)
+            if df is None or df.empty:
+                continue
+        required_bars = max(
+            lookback_days + 2,
+            200 if above_sma200 else (50 if above_sma50 else 20),
+        )
+        if df is None or len(df) < required_bars:
+            continue
+        close = df["Close"]
+        last_close = float(close.iloc[-1])
+        prev_close = float(close.iloc[-2]) if len(close) > 1 else last_close
+        day_chg_pct = ((last_close - prev_close) / prev_close * 100.0) if prev_close else 0.0
+
+        requested_lb = int(momentum_lookback_bars if momentum_lookback_bars is not None else lookback_days)
+        lb_idx = min(max(1, requested_lb), len(close) - 1)
+        base_price = float(close.iloc[-(lb_idx + 1)])
+        win_ret_pct = ((last_close - base_price) / base_price * 100.0) if base_price else 0.0
+
+        sma20 = float(close.tail(20).mean())
+        sma50 = float(close.tail(50).mean()) if len(close) >= 50 else np.nan
+        sma200 = float(close.tail(200).mean()) if len(close) >= 200 else np.nan
+        # Momentum/confirmation indicators calculated from the same OHLCV series.
+        delta = close.diff()
+        gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False, min_periods=14).mean()
+        rs = gain / loss.replace(0, np.nan)
+        rsi14 = float((100 - (100 / (1 + rs))).iloc[-1]) if len(close) >= 15 else np.nan
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        macd_line = ema12 - ema26
+        macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+        macd_hist = float((macd_line - macd_signal).iloc[-1])
+        volume = pd.to_numeric(df.get("Volume", pd.Series(index=df.index, dtype=float)), errors="coerce")
+        avg_volume20 = float(volume.tail(20).mean()) if volume.notna().sum() >= 10 else np.nan
+        latest_volume = float(volume.iloc[-1]) if len(volume) and pd.notna(volume.iloc[-1]) else np.nan
+        relative_volume = latest_volume / avg_volume20 if np.isfinite(avg_volume20) and avg_volume20 > 0 and np.isfinite(latest_volume) else np.nan
+        high_52w = float(close.tail(252).max())
+        dist_high_pct = ((last_close - high_52w) / high_52w * 100.0) if high_52w else 0.0
+
+        if min_return_pct is not None and win_ret_pct < min_return_pct:
+            continue
+        if max_return_pct is not None and win_ret_pct > max_return_pct:
+            continue
+        if above_sma50 and (not np.isfinite(sma50) or last_close < sma50):
+            continue
+        if above_sma200 and (not np.isfinite(sma200) or last_close < sma200):
+            continue
+
+        trend_tag = (
+            "Strong Uptrend"
+            if (np.isfinite(sma50) and last_close >= sma50 and last_close >= sma20)
+            else ("Pullback / Base" if (np.isfinite(sma50) and last_close >= sma50) else "Below 50-DMA")
+        )
+        if legacy_snapshot:
+            stop_loss = round(min(float(df["Low"].tail(5).min()), last_close * 0.96), 2)
+            risk_per_share = max(last_close - stop_loss, last_close * 0.01)
+            atr = np.nan
+        else:
+            prev_close_series = close.shift(1)
+            tr = pd.concat([(df["High"]-df["Low"]).abs(), (df["High"]-prev_close_series).abs(), (df["Low"]-prev_close_series).abs()], axis=1).max(axis=1)
+            atr = float(tr.tail(14).mean()) if len(tr.dropna()) >= 5 else float(df["High"].iloc[-1]-df["Low"].iloc[-1])
+            swing_low = float(df["Low"].tail(5).min())
+            stop_loss = round(min(swing_low, last_close - 1.5 * max(atr, 0.0)), 2)
+            risk_per_share = last_close - stop_loss
+            if not np.isfinite(risk_per_share) or risk_per_share <= 0:
+                continue
+        target_1r = round(last_close + risk_per_share, 2)
+        target_2r = round(last_close + 2.0 * risk_per_share, 2)
+
+        candle_stats = _latest_completed_candle_stats(df, interval)
+        row_dict = (
+            {
+                "Ticker": tkr,
+                **candle_stats,
+                "Close": round(last_close, 2),
+                "DayChgPct": round(day_chg_pct, 2),
+                ("Ret_" + str(lookback_days) + "d_Pct") if legacy_snapshot else "MomentumReturnPct": round(win_ret_pct, 2),
+                **({"ATR14": round(atr, 2)} if not legacy_snapshot else {}),
+                "SMA20": round(sma20, 2),
+                "SMA50": round(sma50, 2) if np.isfinite(sma50) else np.nan,
+                "SMA200": round(sma200, 2) if np.isfinite(sma200) else np.nan,
+                "RSI14": round(rsi14, 2) if np.isfinite(rsi14) else np.nan,
+                "MACDHistogram": round(macd_hist, 4) if np.isfinite(macd_hist) else np.nan,
+                "RelativeVolume20": round(relative_volume, 2) if np.isfinite(relative_volume) else np.nan,
+                "FromHighPct": round(dist_high_pct, 2),
+                "Setup": trend_tag,
+                "StopLoss": stop_loss,
+                "Target1R": target_1r,
+                "Target2R": target_2r,
+                "Source": source_tag,
+            }
+        )
+        if use_new:
+            ev = scanner_engine.evaluate(df, interval, engine_kind, daily_bias.get(tkr))
+            if ev is None:
+                continue  # no clean setup on either side
+            row_dict.update(ev)
+        rows.append(row_dict)
+
+    if not rows:
+        return pd.DataFrame()
+    sort_col = f"Ret_{lookback_days}d_Pct" if legacy_snapshot else "MomentumReturnPct"
+    result = pd.DataFrame(rows)
+    result["Timeframe"] = interval
+    if use_new and "TechnicalScore" in result.columns:
+        result = result.sort_values(by=["TechnicalScore", "RelativeVolume20"], ascending=[False, False], na_position="last").reset_index(drop=True)
+    else:
+        result = result.sort_values(by=[sort_col, "DayChgPct"], ascending=[False, False]).reset_index(drop=True)
+    if not legacy_snapshot:
+        result = _add_precision_intelligence(result, source_tag)
+        engine = (
+            "investment" if "investment" in source_tag else
+            "swing" if "swing" in source_tag else
+            "fno_intraday" if "intraday" in source_tag else
+            "fno_positional" if "positional" in source_tag else
+            "fno_index"
+        )
+        try:
+            result = enrich_candidates(result, engine=engine, max_detail=30)
+        except Exception as exc:
+            result["PrecisionDataStatus"] = f"Enrichment unavailable: {type(exc).__name__}"
+            result["PrecisionRank"] = np.arange(1, len(result) + 1)
+    return result
+
+
+
+def _add_precision_intelligence(df: pd.DataFrame, engine: str) -> pd.DataFrame:
+    """Rank available technical evidence; never invent unavailable market/sector/derivatives data."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    if "Direction" in out.columns and "TechnicalScore" in out.columns:
+        # Score/evidence already produced by scanner_engine (long + short aware).
+        out["Engine"] = engine
+        out = out.sort_values("TechnicalScore", ascending=False).reset_index(drop=True)
+        out["QualityRank"] = np.arange(1, len(out) + 1)
+        return out
+    score = pd.Series(0.0, index=out.index)
+    reasons = [[] for _ in range(len(out))]
+    def add(mask, points, reason):
+        nonlocal score
+        valid = mask.fillna(False) if hasattr(mask, "fillna") else pd.Series(mask, index=out.index).fillna(False)
+        score.loc[valid] += points
+        for i, ok in enumerate(valid.tolist()):
+            if ok: reasons[i].append(reason)
+    close = pd.to_numeric(out.get("Close"), errors="coerce")
+    sma20 = pd.to_numeric(out.get("SMA20"), errors="coerce")
+    sma50 = pd.to_numeric(out.get("SMA50"), errors="coerce")
+    sma200 = pd.to_numeric(out.get("SMA200"), errors="coerce")
+    mom = pd.to_numeric(out.get("MomentumReturnPct", out.get("DayChgPct")), errors="coerce")
+    add(close > sma20, 12, "Above 20-DMA")
+    add((sma50.notna()) & (close > sma50), 14, "Above 50-DMA")
+    add((sma200.notna()) & (close > sma200), 14, "Above 200-DMA")
+    add((sma20.notna()) & (sma50.notna()) & (sma20 > sma50), 10, "20-DMA above 50-DMA")
+    add(mom > 0, 10, "Positive momentum")
+    add(mom >= 2, 6, "Momentum expansion")
+    rsi = pd.to_numeric(out.get("RSI14", pd.Series(np.nan, index=out.index)), errors="coerce")
+    macd_hist = pd.to_numeric(out.get("MACDHistogram", pd.Series(np.nan, index=out.index)), errors="coerce")
+    relvol = pd.to_numeric(out.get("RelativeVolume20", pd.Series(np.nan, index=out.index)), errors="coerce")
+    add((rsi >= 50) & (rsi <= 70), 8, "RSI bullish and not overbought")
+    add(macd_hist > 0, 8, "Positive MACD histogram")
+    add(relvol >= 1.2, 8, "Volume above 20-period baseline")
+    risk_pct = ((close - pd.to_numeric(out.get("StopLoss"), errors="coerce")) / close * 100).replace([np.inf,-np.inf],np.nan)
+    rr = ((pd.to_numeric(out.get("Target1R"), errors="coerce") - close) / (close - pd.to_numeric(out.get("StopLoss"), errors="coerce"))).replace([np.inf,-np.inf],np.nan)
+    add(rr >= 1.5, 14, "Reward/risk at least 1.5")
+    add((risk_pct > 0) & (risk_pct <= 5), 8, "Risk distance within 5%")
+    # A deterministic 0-100 technical-evidence score, not a probability or win-rate claim.
+    out["TechnicalScore"] = score.clip(0,100).round(1)
+    out["TechnicalEvidence"] = ["; ".join(x) if x else "Limited technical confirmation" for x in reasons]
+    out["Engine"] = engine
+    out = out.sort_values(["TechnicalScore", "MomentumReturnPct" if "MomentumReturnPct" in out.columns else "DayChgPct"], ascending=[False,False]).reset_index(drop=True)
+    out["QualityRank"] = np.arange(1, len(out)+1)
+    return out
+
+def _render_recommendation_centre(module_key: str, candidate_frames: List[pd.DataFrame], setup_type: str) -> None:
+    """Admin-only review controls plus subscriber recommendation/alert feed."""
+    auth_data=st.session_state.get("imt_firebase_auth")
+    if isinstance(auth_data,dict):
+        token=auth_data.get("idToken") or auth_data.get("id_token")
+    else:
+        token=getattr(auth_data,"idToken",None) if auth_data else None
+    if not token:
+        return
+    headers={"Authorization":f"Bearer {token}"}
+    frames=[f for f in candidate_frames if f is not None and not f.empty]
+    candidates=pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()
+    # Green styling is scoped ONLY to this recommendation expander.
+    with st.container(key="imt_recommendation_panel"):
+        st.markdown("""
+        <style>
+        div.st-key-imt_recommendation_panel div[data-testid="stExpander"] {
+            border: 1px solid #12A66A !important;
+            border-radius: 10px !important;
+            overflow: hidden !important;
+        }
+        div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details > summary {
+            background: #DDF7E9 !important;
+            color: #075B3B !important;
+            font-weight: 700 !important;
+            border-radius: 9px !important;
+        }
+        div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details > summary:hover {
+            background: #C7F0DA !important;
+        }
+        div.st-key-imt_recommendation_panel div[data-testid="stExpander"] details[open] > summary {
+            background: #B7EBCF !important;
+        }
+        </style>
+        """, unsafe_allow_html=True)
+        with st.expander("Recommendations & Exit Alerts", expanded=False):
+            st.caption("Only admin-approved recommendations are visible to active subscribers. Alerts require trusted market-price updates. TechnicalScore ranks available evidence; it is not a probability of profit.")
+            if st.session_state.get("imt_is_admin") is True and not candidates.empty:
+                options={f"{r.get('Ticker')} · {r.get('Timeframe','')} · ₹{float(r.get('Close',0)):.2f}":r for _,r in candidates.iterrows()}
+                chosen=st.selectbox("Candidate for admin review",list(options),key=f"rec_candidate_{module_key}_{setup_type}")
+                row=options[chosen]
+                if st.button("Send candidate to Admin Review Centre",key=f"rec_submit_{module_key}_{setup_type}"):
+                    payload={
+                        "module":module_key,"setup_type":setup_type,"symbol":str(row.get("Ticker","")).upper(),
+                        "direction":str(row.get("Direction","LONG")),"timeframe":str(row.get("Timeframe",setup_type)),
+                        "entry":float(row.get("Close")),"stop_loss":float(row.get("StopLoss")),
+                        "target_1":float(row.get("Target1R")),"target_2":float(row.get("Target2R")),
+                        "rationale":f"Scanner candidate: {row.get('Setup',row.get('Pattern','Technical setup'))}. Momentum {row.get('MomentumReturnPct','n/a')}%. Precision score {row.get('PrecisionScore',row.get('TechnicalScore','n/a'))}.",
+                        "risk_note":"Underlying price levels only. Verify timestamps, liquidity, brokerage, slippage and all provider data before acting.",
+                        "precision_score":float(row.get("PrecisionScore",row.get("TechnicalScore",0)) or 0),
+                        "signal_candle_time":str(row.get("SignalCandleTimeIST", "")),
+                        "previous_candle_move":str(row.get("PreviousCandleMove", "Unavailable")),
+                        "previous_candle_change_pct":(float(row.get("PreviousCandleChangePct")) if pd.notna(row.get("PreviousCandleChangePct")) else None),
+                        "atr14":(float(row.get("ATR14")) if pd.notna(row.get("ATR14")) and float(row.get("ATR14")) > 0 else None),
+                        "analysis":{
+                            k:(None if pd.isna(row.get(k)) else (row.get(k).item() if hasattr(row.get(k), "item") else row.get(k)))
+                            for k in ["TechnicalScore","TechnicalEvidence","PrecisionScore","PrecisionRank","FundamentalQualityScore","MarketRegime","MarketFactorNote",
+                                      "MarketVolatility","IndiaVIX","MarketBreadthPct","Sector",
+                                      "SectorReturn3M","NiftyReturn3M","SectorVsNifty3M","SectorBreadthPct",
+                                      "SectorBreadthSample","StockReturn3M","StockVsSectorRS3M","NewsDataStatus",
+                                      "NewsCatalystScore","NewsHeadlines","RevenueGrowthPct","EarningsGrowthPct",
+                                      "ProfitMarginPct","ROEPct","DebtToEquity","PE","ForwardPE","PriceToBook",
+                                      "FundamentalDataStatus","OptionChainStatus","NearestOptionExpiry",
+                                      "CallOpenInterest","PutOpenInterest","PutCallOIRatio"]
+                            if k in row.index
+                        },
+                    }
+                    try:
+                        resp=requests.post(f"{PAYMENT_API_BASE_URL}/recommendations",json=payload,headers=headers,timeout=20)
+                        if resp.status_code==200:
+                            st.success("Candidate submitted privately for your approval.")
+                        elif resp.status_code==403:
+                            st.error("Admin permission is required to submit candidates.")
+                        else:
+                            st.error(f"Could not submit candidate: {resp.text[:300]}")
+                    except requests.RequestException as exc:
+                        st.error(f"Recommendation API unavailable: {exc}")
+            # Admin review centre is hidden from subscribers by API authorization.
+            try:
+                admin_resp=requests.get(f"{PAYMENT_API_BASE_URL}/recommendations/admin",headers=headers,timeout=12) if st.session_state.get("imt_is_admin") is True else None
+                if admin_resp is not None and admin_resp.status_code==200:
+                    st.markdown("**Private Admin Review Centre**")
+                    records=admin_resp.json().get("recommendations",[])
+                    records=[r for r in records if r.get("module")==module_key]
+                    if records:
+                        admin_view = [{k:r.get(k) for k in ("symbol","module","setup_type","direction","timeframe","entry","stop_loss","target_1","target_2","rationale","risk_note","status","created_at","published_at")} for r in records]
+                        if admin_view: st.dataframe(pd.DataFrame(admin_view),width='stretch',hide_index=True)
+                        pending=[r for r in records if r.get("status")=="pending"]
+                        if pending:
+                            labels={f"{r.get('symbol')} · {r.get('timeframe')} · {r.get('status')}":r for r in pending}
+                            label=st.selectbox("Review pending candidate",list(labels),key=f"rec_review_pick_{module_key}_{setup_type}")
+                            rec=labels[label]
+                            st.caption("Review and revise price levels before publishing.")
+                            ec1,ec2,ec3,ec4=st.columns(4)
+                            new_entry=ec1.number_input("Entry",value=float(rec["entry"]),key=f"rec_entry_{rec['id']}")
+                            new_sl=ec2.number_input("Stop loss",value=float(rec["stop_loss"]),key=f"rec_sl_{rec['id']}")
+                            new_t1=ec3.number_input("Target 1",value=float(rec["target_1"]),key=f"rec_t1_{rec['id']}")
+                            new_t2=ec4.number_input("Target 2",value=float(rec["target_2"]),key=f"rec_t2_{rec['id']}")
+                            if st.button("Save revised levels",key=f"rec_levels_{rec['id']}"):
+                                rr=requests.patch(f"{PAYMENT_API_BASE_URL}/recommendations/{rec['id']}/levels",json={"entry":new_entry,"stop_loss":new_sl,"target_1":new_t1,"target_2":new_t2},headers=headers,timeout=15)
+                                st.success("Revised levels saved.") if rr.ok else st.error(rr.text[:250])
+                            a,b=st.columns(2)
+                            if a.button("Approve & Publish",key=f"rec_approve_{rec['id']}",type="primary"):
+                                rr=requests.post(f"{PAYMENT_API_BASE_URL}/recommendations/{rec['id']}/approve",headers=headers,timeout=15)
+                                st.success("Published to active subscribers.") if rr.ok else st.error(rr.text[:250])
+                            if b.button("Reject",key=f"rec_reject_{rec['id']}"):
+                                rr=requests.post(f"{PAYMENT_API_BASE_URL}/recommendations/{rec['id']}/reject",headers=headers,timeout=15)
+                                st.info("Candidate rejected.") if rr.ok else st.error(rr.text[:250])
+                        published=[r for r in records if r.get("status")=="published"]
+                        if published:
+                            close_labels={f"{r.get('symbol')} · {r.get('timeframe')}":r for r in published}
+                            close_label=st.selectbox("Close published recommendation",list(close_labels),key=f"rec_close_pick_{module_key}_{setup_type}")
+                            if st.button("Mark recommendation completed / closed",key=f"rec_close_{close_labels[close_label]['id']}"):
+                                rr=requests.post(f"{PAYMENT_API_BASE_URL}/recommendations/{close_labels[close_label]['id']}/close",headers=headers,timeout=15)
+                                st.success("Recommendation closed.") if rr.ok else st.error(rr.text[:250])
+                    else:
+                        st.info("No recommendations have been submitted for this scanner.")
+                elif admin_resp is not None and admin_resp.status_code not in (401,403):
+                    st.warning("Admin review service is temporarily unavailable.")
+            except requests.RequestException:
+                st.caption("Admin review service is currently unreachable.")
+            # Subscriber feed: endpoint returns only modules with active entitlements.
+            try:
+                rec_resp=requests.get(f"{PAYMENT_API_BASE_URL}/recommendations",headers=headers,timeout=12)
+                if rec_resp.ok:
+                    visible=[r for r in rec_resp.json().get("recommendations",[]) if r.get("module")==module_key]
+                    st.markdown("**Published Recommendations**")
+                    if visible:
+                        public_cols = ("symbol","module","setup_type","direction","timeframe","entry","stop_loss","target_1","target_2","rationale","risk_note","signal_candle_time","previous_candle_move","published_at")
+                        rec_df=pd.DataFrame([{k:r.get(k) for k in public_cols} for r in visible])
+                        if "published_at" in rec_df: rec_df["published_at"] = rec_df["published_at"].map(_format_ist_timestamp)
+                        if "signal_candle_time" in rec_df: rec_df["signal_candle_time"] = rec_df["signal_candle_time"].map(_format_ist_timestamp)
+                        if "previous_candle_move" in rec_df:
+                            rec_df["PreviousCandleChangePct"]=[r.get("previous_candle_change_pct") for r in visible]
+                            st.dataframe(_direction_style(_scanner_display_df(rec_df)),width='stretch',hide_index=True)
+                        else: st.dataframe(rec_df,width='stretch',hide_index=True)
+                    else:
+                        st.info("No published recommendations for this scanner.")
+                alert_resp=requests.get(f"{PAYMENT_API_BASE_URL}/recommendation-alerts",headers=headers,timeout=12)
+                if alert_resp.ok:
+                    alerts=[a for a in alert_resp.json().get("alerts",[]) if a.get("module")==module_key]
+                    st.markdown("**Automatic Exit Alerts**")
+                    if alerts:
+                        alert_df=pd.DataFrame(alerts)
+                        if "triggered_at" in alert_df: alert_df["triggered_at"] = alert_df["triggered_at"].map(_format_ist_timestamp)
+                        st.dataframe(_direction_style(_scanner_display_df(alert_df)),width='stretch',hide_index=True)
+                    else:
+                        st.caption("No exit alerts have been triggered.")
+            except requests.RequestException:
+                st.caption("Published recommendations and alerts could not be refreshed.")
+
+def render_paid_fno_and_index_tab() -> None:
+    unlocked = _render_subscription_gate(
+        module_key="fno_index", title="Paid F&O Stocks & Index Scanner",
+        subtitle="NSE F&O stocks and index setups with NSE-session-aligned candles.",
+        plans=[
+            ("Option / F&O Monthly", "₹2,000 / month", "Billed monthly for F&O & Index setups"),
+            ("Option / F&O 6 Months", "₹4,000 / 6 months", "Save ₹8,000 vs monthly billing"),
+            ("Option / F&O Annual", "₹6,000 / year", "Best value annual F&O & Index access"),
+        ],
+    )
+    if not unlocked:
+        return
+    if st.button("Refresh available market data", key="refresh_market_fno_index"):
+        st.cache_data.clear()
+        st.rerun()
+    _render_recommendation_centre("fno_index", [st.session_state.get("paid_fno_index_setups_df"), st.session_state.get("paid_fno_stocks_df")], "intraday_or_positional")
+    c1,c2,c3=st.columns([1.5,1.2,1.2])
+    with c1:
+        fno_count=st.slider("F&O stocks to include",10,len(DEFAULT_FNO_TICKERS),len(DEFAULT_FNO_TICKERS),10,key="paid_fno_count")
+    with c2:
+        tf_choice=st.selectbox("Scan timeframe",PAID_FNO_TIMEFRAMES,index=6,key="paid_fno_tf")
+    with c3:
+        lookback=st.selectbox("Momentum lookback (bars)",list(range(1,21)),index=9,key="paid_fno_lb")
+    scan_mode=st.radio("F&O setup type",["Intraday","Positional"],horizontal=True,key="paid_fno_mode")
+    if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
+        st.info("Intraday mode is designed for 5m, 10m, 15m and 30m.")
+    if scan_mode=="Positional" and tf_choice in {"5m","10m","15m"}:
+        st.info("Positional mode is designed for 30m, 1h, 4h, daily, weekly and monthly.")
+    if st.button("Scan F&O Stocks & Index Setups",type="primary",key="btn_paid_fno_scan"):
+        try:
+            with st.spinner("Scanning NSE indices and F&O stocks…"):
+                # Legacy NSE Index Snapshot is preserved: daily, one-year, same calculation.
+                idx_snapshot=_scan_custom_universe(tuple(INDEX_TICKERS),interval="1d",period="1y",lookback_days=lookback,source_tag="paid_index_snapshot",legacy_snapshot=True)
+                idx_setups=_scan_custom_universe(tuple(INDEX_TICKERS),interval=tf_choice,period=PAID_FNO_PERIODS[tf_choice],lookback_days=lookback,source_tag="paid_index_setups",momentum_lookback_bars=lookback)
+                fno_df=_scan_custom_universe(tuple(DEFAULT_FNO_TICKERS[:fno_count]),interval=tf_choice,period=PAID_FNO_PERIODS[tf_choice],lookback_days=lookback,source_tag=f"paid_fno_{scan_mode.lower()}",momentum_lookback_bars=lookback)
+            st.session_state["paid_fno_idx_df"]=idx_snapshot
+            st.session_state["paid_fno_index_setups_df"]=idx_setups
+            st.session_state["paid_fno_stocks_df"]=fno_df
+            st.session_state["paid_fno_scan_tf"]=tf_choice
+            st.session_state["paid_fno_scan_mode"]=scan_mode
+            if idx_setups.empty and fno_df.empty:
+                st.warning("NO HIGH-QUALITY SETUP — no matching candidates were returned.")
+        except Exception as exc:
+            st.error(f"F&O scanner could not complete: {exc}")
+    idx_df=st.session_state.get("paid_fno_idx_df")
+    idx_setups_df=st.session_state.get("paid_fno_index_setups_df")
+    fno_df=st.session_state.get("paid_fno_stocks_df")
+    active_tf=st.session_state.get("paid_fno_scan_tf",tf_choice)
+    if idx_df is None and fno_df is None:
+        st.info("Choose timeframe and lookback, then run the F&O scan.")
+        return
+    # Keep the existing snapshot section separate and unchanged in purpose.
+    st.markdown("#### NSE Index Snapshot")
+    if idx_df is not None and not idx_df.empty:
+        st.dataframe(_scanner_display_df(idx_df),width='stretch',hide_index=True)
+    else:
+        st.warning("No index snapshot data returned right now.")
+    st.markdown(f"#### NSE Index Setups · {active_tf}")
+    if idx_setups_df is not None and not idx_setups_df.empty:
+        st.markdown(f"**All ranked index candidates ({len(idx_setups_df)})**")
+        _render_scan_table(idx_setups_df, "idx_setups")
+    else:
+        st.info("NO HIGH-QUALITY SETUP in the selected index timeframe.")
+    st.markdown(f"#### {st.session_state.get('paid_fno_scan_mode',scan_mode)} F&O Stock Setups · {active_tf}")
+    st.caption("Precision ranking combines available technical, sector-relative, scanned-universe sector breadth, news and (where returned) option-chain evidence. Sector breadth is based only on this scan's universe, not every NSE constituent. Missing provider data is marked unavailable; score is not a profit probability.")
+    if fno_df is not None and not fno_df.empty:
+        st.markdown(f"**All ranked F&O candidates ({len(fno_df)})**")
+        _render_scan_table(fno_df, "fno_setups")
+        pick=st.selectbox("Inspect chart (all ranked candidates)",fno_df["Ticker"].tolist(),key="paid_fno_chart_pick")
+        row=fno_df[fno_df["Ticker"]==pick].iloc[0]
+        chart_tf = active_tf if active_tf in PAID_FNO_TIMEFRAMES else "1d"
+        chart_period = PAID_FNO_PERIODS.get(chart_tf, "1y")
+        render_realtime_stock_chart(ticker=str(pick), interval=chart_tf, period=chart_period, stop_loss=row.get("StopLoss"), target_1r=row.get("Target1R"), target_2r=row.get("Target2R"))
+        if st.button("Run chronological holdout validation (research only)", key="fno_holdout_btn"):
+            try:
+                hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
+                bt = walk_forward_holdout(hist, horizon=max(1, int(lookback)))
+                st.json(bt)
+            except Exception as exc:
+                st.warning(f"Historical check unavailable: {exc}")
+    else:
+        st.info("NO HIGH-QUALITY SETUP in the selected F&O stock universe.")
+
+
+def render_paid_swing_trading_tab() -> None:
+    unlocked = _render_subscription_gate(
+        module_key="swing",
+        title="Paid incredible swing trading stocks",
+        subtitle="Multi-day momentum and trend-continuation setups filtered above 50-DMA.",
+        plans=[
+            ("Swing Monthly", "₹1,000 / month", "Billed monthly for swing trading setups"),
+            ("Swing 6 Months", "₹3,000 / 6 months", "Save ₹3,000 vs monthly billing"),
+            ("Swing Annual", "₹5,000 / year", "Full-year swing trading scanner access"),
+        ],
+    )
+    if not unlocked:
+        return
+    if st.button("Refresh available market data", key="refresh_market_swing"):
+        st.cache_data.clear()
+        st.rerun()
+    _render_recommendation_centre("swing", [st.session_state.get("paid_swing_df")], "swing")
+
+    c1, c2, c3 = st.columns([1.5, 1.5, 1.5])
+    with c1:
+        swing_lb = st.selectbox("Swing window (days)", list(range(1, 21)), index=19, key="swing_lb_days")
+    with c2:
+        min_ret = st.number_input("Min window return (%)", min_value=-20.0, max_value=50.0, value=2.0, step=1.0, key="swing_min_ret")
+    with c3:
+        require_50dma = st.checkbox("Require price above 50-DMA", value=True, key="swing_req_50dma")
+
+    if st.button("Scan Paid Swing Trading Stocks", type="primary", key="btn_paid_swing_scan"):
+        try:
+            with st.spinner("Scanning swing trading candidates…"):
+                df = _scan_custom_universe(
+                    tuple(SWING_CANDIDATE_TICKERS), interval="1d", period="1y",
+                    lookback_days=swing_lb, min_return_pct=float(min_ret),
+                    above_sma50=require_50dma, source_tag="paid_swing_scanner",
+                )
+            st.session_state["paid_swing_df"] = df
+        except Exception as exc:
+            st.error(f"Swing scanner could not complete: {exc}")
+
+    df = st.session_state.get("paid_swing_df")
+    if df is None:
+        st.info("Click **Scan Paid Swing Trading Stocks** to generate multi-day swing setups.")
+        return
+    if df.empty:
+        st.warning("No swing setups met your return or 50-DMA filter. Lower the minimum return threshold and scan again.")
+        return
+
+    st.markdown(f"**All ranked Swing candidates ({len(df)})**")
+    _render_scan_table(df, "swing_setups")
+    pick = st.selectbox("Select any swing stock for chart", df["Ticker"].tolist(), key="swing_chart_pick")
+    if st.button("Run chronological holdout validation (research only)", key="swing_backtest_btn"):
+        try:
+            hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
+            bt = walk_forward_holdout(hist, horizon=max(1, int(swing_lb)))
+            st.json(bt)
+        except Exception as exc:
+            st.warning(f"Historical check unavailable: {exc}")
+    row = df[df["Ticker"] == pick].iloc[0]
+    render_realtime_stock_chart(
+        ticker=str(pick),
+        interval="1d",
+        period="6mo",
+        stop_loss=row.get("StopLoss"),
+        target_1r=row.get("Target1R"),
+        target_2r=row.get("Target2R"),
+    )
+
+
+def render_paid_investment_tab() -> None:
+    unlocked = _render_subscription_gate(
+        module_key="investment",
+        title="Paid incredible investment stocks",
+        subtitle="Longer-horizon large-cap and compounding leaders evaluated against 200-DMA and 52-week highs.",
+        plans=[
+            ("Investment Annual", "₹5,000 / year", "Full-year long-term investment scanner access"),
+        ],
+    )
+    if not unlocked:
+        return
+    if st.button("Refresh available market data", key="refresh_market_investment"):
+        st.cache_data.clear()
+        st.rerun()
+    _render_recommendation_centre("investment", [st.session_state.get("paid_inv_df")], "investment")
+
+    c1, c2 = st.columns([1.5, 1.5])
+    with c1:
+        inv_lb = st.selectbox("Medium/long lookback (days)", list(range(1, 31)), index=29, key="inv_lb_days")
+    with c2:
+        require_200dma = st.checkbox("Require price above 200-DMA", value=True, key="inv_req_200dma")
+
+    if st.button("Scan Paid Investment Stocks", type="primary", key="btn_paid_inv_scan"):
+        try:
+            with st.spinner("Evaluating long-term investment candidates…"):
+                df = _scan_custom_universe(
+                    tuple(INVESTMENT_CANDIDATE_TICKERS), interval="1d", period="1y",
+                    lookback_days=inv_lb, above_sma200=require_200dma,
+                    source_tag="paid_investment_scanner",
+                )
+            st.session_state["paid_inv_df"] = df
+        except Exception as exc:
+            st.error(f"Investment scanner could not complete: {exc}")
+
+    df = st.session_state.get("paid_inv_df")
+    if df is None:
+        st.info("Click **Scan Paid Investment Stocks** to screen long-term trend leaders.")
+        return
+    if df.empty:
+        st.warning("No investment stocks matched the 200-DMA filter right now.")
+        return
+
+    st.markdown(f"**All ranked Investment candidates ({len(df)})**")
+    _render_scan_table(df, "invest_setups")
+    pick = st.selectbox("Select any investment stock for chart", df["Ticker"].tolist(), key="inv_chart_pick")
+    if st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):
+        try:
+            hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
+            bt = walk_forward_holdout(hist, horizon=max(1, int(inv_lb)))
+            st.json(bt)
+        except Exception as exc:
+            st.warning(f"Historical check unavailable: {exc}")
+    row = df[df["Ticker"] == pick].iloc[0]
+    render_realtime_stock_chart(
+        ticker=str(pick),
+        interval="1d",
+        period="1y",
+        stop_loss=row.get("StopLoss"),
+        target_1r=row.get("Target1R"),
+        target_2r=row.get("Target2R"),
+    )
