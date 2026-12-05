@@ -1,0 +1,10 @@
+streamlit>=1.37
+pandas
+numpy
+plotly
+requests
+Pillow
+beautifulsoup4
+yfinance
+firebase-admin
+streamlit-cookies-controller
