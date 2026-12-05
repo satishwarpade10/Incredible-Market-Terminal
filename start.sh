@@ -1,0 +1,48 @@
+#!/bin/bash
+set -e
+
+python - <<'PY'
+from pathlib import Path
+import re
+import streamlit
+
+TITLE = "IncredMT | Intelligence Meets Trading"
+DESC = "NSE F&amp;O scanners, historical chart patterns, swing trading opportunities and market intelligence in one workspace."
+
+p = Path(streamlit.__file__).parent / "static" / "index.html"
+html = p.read_text(encoding="utf-8")
+
+html = re.sub(
+    r"<title>.*?</title>",
+    f"<title>{TITLE}</title>",
+    html,
+    count=1,
+    flags=re.I | re.S
+)
+
+if 'property="og:title"' not in html:
+    metadata = f"""
+    <meta name="description" content="{DESC}">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="IncredMT">
+    <meta property="og:title" content="{TITLE}">
+    <meta property="og:description" content="{DESC}">
+    <meta property="og:url" content="https://www.incredmt.com/">
+    <meta property="og:image" content="https://www.incredmt.com/app/static/share-image.jpg">
+    <meta property="og:image:type" content="image/jpeg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="IncredMT - Intelligence Meets Trading">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="{TITLE}">
+    <meta name="twitter:description" content="{DESC}">
+    <meta name="twitter:image" content="https://www.incredmt.com/app/static/share-image.jpg">
+    """
+    html = html.replace("</head>", metadata + "\n</head>", 1)
+
+p.write_text(html, encoding="utf-8")
+print("IncredMT branding applied.")
+
+PY
+
+exec streamlit run app.py --server.address 0.0.0.0 --server.port "$PORT" --server.enableStaticServing true
