@@ -1,4 +1,4 @@
-streamlit>=1.50
+8streamlit>=1.50
 pandas
 numpy
 plotly
@@ -14,3 +14,4 @@ fastapi
 uvicorn
 razorpay
 setuptools<81
+pyotp==2.9.0
