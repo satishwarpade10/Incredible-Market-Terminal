@@ -11,6 +11,7 @@ from statistics import median
 import logging
 import threading
 from zoneinfo import ZoneInfo
+from momentum_window import WindowBook
 
 IST = ZoneInfo('Asia/Kolkata')
 BODY_MIN = .65
@@ -139,10 +140,17 @@ class State:
             if side*(b.c-self.vwap)<=0: continue
             move=side*(b.c/b.o-1)*100
             if move<.18 or move>2.5 or b.turnover<2_000_000: continue
-            if base and (local<1.35 or side*(b.c-(max(x.h for x in base[-5:]) if side==1 else min(x.l for x in base[-5:])))<=0): continue
+            # A gradual turnover build can qualify before a 2.5x surge.
+            # Use earlier disjoint completed minutes, not future/partial bars.
+            pressure=(median(x.vol for x in base[-3:])/median(x.vol for x in base[:-3])) if len(base)>=6 else None
+            gradual=pressure is not None and pressure>=1.4 and local>=1.15 and b.turnover>=4_000_000
+            if base and ((local<1.35 and not gradual) or side*(b.c-(max(x.h for x in base[-5:]) if side==1 else min(x.l for x in base[-5:])))<=0): continue
+            expansion=None; compression=None
             if base:
                 atr=median(x.h-x.l for x in base)
                 if atr<=0 or abs(b.c-b.o)<.7*atr: continue
+                expansion=abs(b.c-b.o)/atr
+                compression=(max(x.h for x in base[-5:])-min(x.l for x in base[-5:]))/atr
                 # Reject chasing a preceding multi-minute impulse. Opening gap itself is not counted.
                 if len(base)>=3 and side*(base[-1].c/base[-3].o-1)*100>.65: continue
             trigger=(max(x.h for x in base[-5:]) if side==1 else min(x.l for x in base[-5:])) if base else b.o
@@ -151,7 +159,8 @@ class State:
                         score=round(min(score,99),1),body=round(abs(c-o)/(h-l)*100,1),
                         minute_body=round(abs(b.c-b.o)/(b.h-b.l)*100,1),local=round(local,2) if local is not None else None,
                         value=round(b.turnover/1e7,2),window=which,status='SOLID 1m / 5m DEVELOPING',
-                        bucket=bucket,opening_first=opening_first)
+                        bucket=bucket,opening_first=opening_first,move=move,
+                        bucket_move=side*(c/o-1)*100,expansion=expansion,compression=compression,pressure=pressure)
         return None
 
     def evaluate(self, now):
@@ -184,13 +193,16 @@ class State:
 class Monitor:
     def __init__(self):
         self.lock=threading.RLock(); self.allowed=set(); self.states={}; self.rows=[]; self.asof=None
-        self.thread=None; self.stop=threading.Event()
+        self.thread=None; self.stop=threading.Event(); self.windows=WindowBook()
 
     def configure(self,tickers):
         with self.lock: self.allowed={str(t).strip().upper() for t in tickers}
 
     def reset(self):
-        with self.lock: self.states.clear(); self.rows=[]; self.asof=None
+        with self.lock:
+            import time as clock
+            self.windows.reset(clock.time())
+            self.states.clear(); self.rows=[]; self.asof=None
 
     def ingest(self,ticker,ts,p,cum,vwap,prior,spread=None,recv=None):
         if ticker not in self.allowed: return
@@ -204,21 +216,29 @@ class Monitor:
             state=self.states.get(ticker)
             if state is None:
                 state=self.states[ticker]=State()
+            previous_cum=state.cum
             state.ingest(ts,p,cum,vwap,prior,spread)
+            if state.last_ts==ts and state.cum==cum and (previous_cum is None or cum>previous_cum):
+                self.windows.tick(ticker,ts,p,spread,vwap)
 
     def step(self,now,connected=True):
         with self.lock:
             self.asof=now; self.rows=[]
-            if not connected or not _market(now): return
+            if not connected or not _market(now):
+                if self.windows.moves:self.windows.reset(now)
+                return
             for ticker,s in self.states.items():
                 if s.day!=_at(now).date(): continue
                 a=s.evaluate(now)
+                self.windows.evaluate(ticker,s,a,now)
                 if a:
+                    self.windows.consider(ticker,a,s,now)
                     self.rows.append(dict(Ticker=ticker,Direction='BULLISH' if a['side']==1 else 'BEARISH',
                         **{'Signal (IST)':_at(a['detected']).strftime('%H:%M:%S'),'Age (sec)':int(now-a['start']),
                            'Stage':a['status'],'Price':round(a['price'],2),'5m Body %':a['body'],'1m Body %':a['minute_body'],
                            'Local RVOL':a['local'],'1m Value (Cr) approx':a['value'],'Window':a['window'],'Score':a['score']}))
             self.rows.sort(key=lambda x:(-x['Score'],x['Age (sec)'],x['Ticker']))
+            self.windows.prune(now)
 
     def snapshot(self,tickers,now,connected):
         wanted=set(tickers)
@@ -231,6 +251,17 @@ class Monitor:
                   and self.states[r['Ticker']].last_ts is not None and 0<=now-self.states[r['Ticker']].last_ts<=STALE_SECS]
             coverage=sum(1 for t,s in self.states.items() if t in wanted and s.last_ts is not None and 0<=now-s.last_ts<=STALE_SECS)
             return rows,coverage
+
+    def window_snapshot(self,tickers,now,connected):
+        with self.lock:
+            if not connected or not _market(now) or self.asof is None or not 0<=now-self.asof<=12:return []
+            return self.windows.rows(tickers,now,connected)
+
+    def window_history(self,tickers):
+        # Only callers with verified administrator access render these rows.
+        wanted=set(tickers)
+        with self.lock:
+            return [dict(r) for r in self.windows.history if r["Ticker"] in wanted]
 
     def start(self,tickers,feed):
         self.configure(tickers)

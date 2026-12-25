@@ -66,7 +66,7 @@ def project_shortlist(df,*,snapshot=False):
                 obs=''
                 if status=='Latest available':
                     if _number(r.get('WatchOnly'))==1:obs='Watching'
-                    elif _number(r.get('AccelerationPriority'))==2:obs='Momentum observed'
+                    elif _number(r.get('AccelerationPriority')) in (2,3):obs='Momentum observed'
                 out.append((rank,*values,obs))
     v=pd.DataFrame(out,columns=columns);v.attrs={};return v
 
@@ -136,3 +136,56 @@ def cards_html(view,*,dark=False):
         stamp=_time(r.get('Candle end (IST)'))
         cards.append(f'<article class="imt-customer-stock"><div class="imt-customer-head"><span class="imt-customer-symbol">{esc(rank_text+name)}</span><span class="imt-customer-status">{esc(status+obs_text)}</span></div><div class="imt-customer-values"><div><div class="imt-customer-label">{price_label}</div><div class="imt-customer-value">{esc(price)}</div></div><div><div class="imt-customer-label">{change_label}</div><div class="imt-customer-move" style="color:{color}">{esc(delta)}</div><div class="imt-customer-label">{esc(point_text.lstrip(" ·"))}</div></div></div><div class="imt-customer-time">Candle: {esc(stamp)}</div></article>')
     return css+'<div class="imt-customer-grid">'+''.join(cards)+'</div>'
+
+WINDOW_STAGES=("Fresh","Tracking","20-minute review","Momentum weakened","Liquidity weakened","Data interrupted","Window ended","Milestone reached","Momentum stalled")
+WINDOW_COLUMNS=("Rank","Stock","Observed direction","Stage","Observed at (IST)","Age (sec)",
+                "Reference cash (₹)","Last cash (₹)","Cash move (%)","Last trade (IST)","Alert at (IST)")
+
+def project_momentum_windows(rows):
+    """Never send model score, trigger, spread, research outcomes or private reasons."""
+    result=[]
+    rank=0
+    def clock(v):
+        x=str(v)
+        return x if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d",x) else "Unavailable"
+    for r in rows:
+        sym=_symbol(r.get("Ticker"))
+        stage=str(r.get("Stage"))
+        direction=str(r.get("Direction"))
+        if sym=="Unavailable" or stage not in WINDOW_STAGES or direction not in ("Rising","Falling"):continue
+        age=_number(r.get("Age (sec)"))
+        if age is None or not 0<=age<=1800:continue
+        ref=_number(r.get("Reference cash (₹)")); last=_number(r.get("Last cash (₹)"))
+        start=clock(r.get("Observed at")); stamp=clock(r.get("Last trade"))
+        if not ref or ref<=0 or not last or last<=0 or start=="Unavailable" or stamp=="Unavailable":continue
+        if stage=="Fresh":
+            rank+=1
+            ordinal=rank
+        else:ordinal=None
+        # recompute actual signed market change instead of trusting a model field
+        result.append((ordinal,sym,direction,stage,start,int(age),ref,last,round((last/ref-1)*100,3),stamp,clock(r.get("Alert at"))))
+    return pd.DataFrame(result,columns=WINDOW_COLUMNS)
+
+def momentum_cards_html(view,*,dark=False):
+    bg='#152d32' if dark else '#ffffff'; ink='#e9f7f4' if dark else '#16323b'
+    muted='#a8c4c3' if dark else '#57717a'; border='#34575b' if dark else '#dce8e8'
+    up='#73e6b1' if dark else '#087e51'; down='#ff9d9d' if dark else '#b52c38'
+    esc=lambda x:html.escape(str(x),quote=True)
+    css=f'''<style>.imt-window-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:10px;margin-bottom:12px}}
+.imt-window-card{{padding:12px 15px;background:{bg};border:1px solid {border};border-radius:12px;color:{ink};min-width:0}}
+.imt-window-row{{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}}
+.imt-window-name{{font-size:1.02rem;font-weight:750;overflow-wrap:anywhere}}
+.imt-window-detail{{font-size:.75rem;color:{muted};line-height:1.5}}
+.imt-window-value{{font-size:1.24rem;font-weight:740;font-variant-numeric:tabular-nums}}
+.imt-window-divider{{border-top:1px solid {border};margin-top:8px;padding-top:7px}}
+@media(max-width:520px){{.imt-window-grid{{grid-template-columns:1fr}}}}</style>'''
+    cards=[]
+    for _,r in view.iterrows():
+        ref=float(r["Reference cash (₹)"]);last=float(r["Last cash (₹)"]);change=float(r["Cash move (%)"])
+        rank=_number(r.get("Rank"));name=(f"#{int(rank)} · " if rank else "")+str(r["Stock"])
+        age=int(r["Age (sec)"]);stage=r["Stage"];direction=r["Observed direction"]
+        color=up if change>0 else down if change<0 else muted
+        label="Last known cash" if stage in WINDOW_STAGES[3:] else "Latest cash"
+        headline=f"{direction} · {stage}"
+        cards.append(f'<article class="imt-window-card"><div class="imt-window-row"><span class="imt-window-name">{esc(name)}</span><span class="imt-window-detail">{esc(headline)}</span></div><div class="imt-window-row" style="margin:8px 0"><div><div class="imt-window-detail">{label}</div><div class="imt-window-value">₹{last:,.2f}</div></div><div><div class="imt-window-detail">Since observation</div><div class="imt-window-value" style="color:{color}">{change:+.2f}%</div></div></div><div class="imt-window-detail">Reference ₹{ref:,.2f} · {esc(r["Observed at (IST)"])} IST</div><div class="imt-window-detail imt-window-divider">Elapsed {age//60}m {age%60:02d}s · Last trade {esc(r["Last trade (IST)"])} IST</div></article>')
+    return css+'<div class="imt-window-grid">'+''.join(cards)+'</div>'

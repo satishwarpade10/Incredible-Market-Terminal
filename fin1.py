@@ -3595,33 +3595,86 @@ def render_historical_tier_lab(key, universe, module_key):
             logging.getLogger("imt.analytics").exception("Historical tier analysis failed")
             st.warning("Historical candle data is unavailable for this selection.")
 
-def _render_first_candle_momentum(tickers) -> None:
-    """Private research shortlist, separate from completed-candle and subscriber results."""
-    if not _verified_private_admin():
+def _render_first_candle_momentum(tickers, module_key=None) -> None:
+    """Shared, tick-based research view. Existing verified research permission is mandatory."""
+    def authorized():
+        return _verified_private_admin() or (module_key=="fno_index" and _verified_live_research(module_key))
+    if not authorized():
         return
     from first_candle_momentum import MONITOR
+    from customer_view import project_momentum_windows, momentum_cards_html
     import time as clock
+    prefix="fno_momentum_window" if module_key else "admin_momentum_window"
     @st.fragment(run_every=5.0)
     def first_candle_panel():
-        if not _verified_private_admin():
+        if not authorized():
             st.rerun()
-        st.subheader("First Candle Momentum · Live 5m")
-        now = clock.time()
-        connected = live_feed.momentum_connected()
-        rows, coverage = MONITOR.snapshot(tickers, now, connected)
+            return
+        admin=_verified_private_admin()
+        st.subheader("Fresh Momentum · F&O Stocks")
+        now=clock.time()
+        connected=live_feed.momentum_connected()
+        rows,coverage=MONITOR.snapshot(tickers,now,connected)
         if not live_feed.is_market_open():
-            st.caption("Market closed. No live momentum shortlist.")
+            st.caption("Market closed. No fresh live observations.")
         elif not connected:
-            st.caption("Live WebSocket unavailable. No stale or polling-based momentum signals.")
+            st.caption("Live trade data unavailable. No fresh shortlist.")
         else:
-            st.caption(f"Fresh live trades: {coverage}/{len(tickers)} · refresh 5s · solid body ≥65%, directional close ≥80% · 5-minute expiry")
-            if rows:
-                shown = pd.DataFrame(rows)
-                shown["Ticker"] = shown["Ticker"].str.replace(".NS", "", regex=False)
-                st.dataframe(shown, width="stretch", hide_index=True)
+            observations=MONITOR.window_snapshot(tickers,now,connected)
+            public=project_momentum_windows(observations)
+            st.caption(f"Fresh cash data: {coverage}/{len(tickers)} stocks · updates every 5 seconds")
+            choice=st.radio("Observed direction",["All","Rising","Falling"],horizontal=True,key=f"{prefix}_direction")
+            if choice!="All":public=public.loc[public["Observed direction"].eq(choice)]
+            fresh=public.loc[public["Stage"].eq("Fresh")]
+            tracking=public.loc[public["Stage"].isin(["Tracking","20-minute review"])]
+            ended=public.loc[~public["Stage"].isin(["Fresh","Tracking","20-minute review"])]
+            dark=st.session_state.get("imt_dark",False)
+            # Read-only on-screen alerts. Alert values are from the projected,
+            # safe observations; no automatic order or inferred option P&L.
+            alerts=public.loc[public["Stage"].isin(["20-minute review","Momentum weakened","Liquidity weakened","Data interrupted","Window ended","Milestone reached","Momentum stalled"])]
+            if not alerts.empty:
+                st.markdown("#### Exit Review Alerts")
+                for _,alert in alerts.iterrows():
+                    # Cash moves only; flag observed state, not a trade recommendation.
+                    msg=f"{alert['Stock']} · {alert['Stage']} · {alert['Alert at (IST)']} IST · cash move {alert['Cash move (%)']:+.2f}%"
+                    if alert["Stage"]=="Milestone reached":
+                        st.success(msg)
+                    elif alert["Stage"] in ("Momentum weakened","Momentum stalled","Liquidity weakened","Data interrupted"):
+                        st.warning(msg)
+                    else:
+                        st.info(msg)
+            if fresh.empty:
+                st.info("No fresh momentum observation right now. Older moves are not new opportunities.")
             else:
-                st.caption("No fresh solid-body momentum match yet.")
-            st.caption("Developing candles may invalidate before close. Sampled tick candles/value are proxies; missing RVOL is unavailable. Experimental research, not a trade instruction.")
+                st.caption(f"{len(fresh)} fresh observations · priority order")
+                show_all=st.checkbox("Show all fresh stocks",key=f"{prefix}_all") if len(fresh)>12 else False
+                st.markdown(momentum_cards_html(fresh if show_all else fresh.head(12),dark=dark),unsafe_allow_html=True)
+            st.markdown("#### 20–30 minute observation window")
+            st.caption("Exit review at 20 minutes · observation ends at 30 minutes. Weak or stalled momentum and an observed move milestone may trigger an earlier review.")
+            if tracking.empty:
+                st.caption("No ongoing observations.")
+            else:
+                st.markdown(momentum_cards_html(tracking,dark=dark),unsafe_allow_html=True)
+            if not ended.empty:
+                with st.expander("Recently ended observations",expanded=False):
+                    st.markdown(momentum_cards_html(ended,dark=dark),unsafe_allow_html=True)
+            st.caption("Underlying cash moves only. Option strike, expiry, premium and contract liquidity are not verified here. Sampled live trades may be delayed; no trade instruction or guaranteed move.")
+        if admin:
+            with st.expander("Internal momentum research",expanded=False):
+                st.caption("Solid completed 1m, developing 5m and liquidity checks. Sampled trades/volume, not official OHLCV. No simulated option fills.")
+                if rows:
+                    st.dataframe(pd.DataFrame(rows),width="stretch",hide_index=True)
+                active=MONITOR.window_snapshot(tickers,now,connected)
+                hist=MONITOR.window_history(tickers)
+                if active:
+                    st.dataframe(pd.DataFrame(active),width="stretch",hide_index=True)
+                if hist:
+                    research=pd.DataFrame(hist)
+                    st.dataframe(research.tail(100),width="stretch",hide_index=True)
+                    st.download_button("Download research outcomes CSV",research.to_csv(index=False).encode("utf-8"),
+                        file_name="underlying_momentum_observations.csv",mime="text/csv",key=f"{prefix}_research_csv")
+                else:
+                    st.caption("Completed observations will appear here during this server session.")
     first_candle_panel()
 
 
@@ -3901,8 +3954,8 @@ def _private_render_paid_fno_and_index_tab() -> None:
         tf_choice = st.selectbox("Timeframe", timeframes, index=0 if scan_mode == "Intraday" else 3, key=f"customer_fno_tf_{scan_mode}")
         fno_count = len(DEFAULT_FNO_TICKERS)
         lookback = 10
-    if _verified_private_admin() and scan_mode == "Intraday" and tf_choice == "5m":
-        _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]))
+    if scan_mode == "Intraday" and tf_choice == "5m":
+        _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
     if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
         st.info("Intraday mode is designed for 5m, 10m, 15m and 30m.")
     if scan_mode=="Positional" and tf_choice in {"5m","10m","15m"}:
@@ -4004,7 +4057,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
     else:
         st.info("No matching index patterns in the available results." if admin else "No matching indices in the available results.")
     mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
-    st.markdown(f"#### {mode_label} F&O Stock Pattern Results · {active_tf}" if admin else f"#### {mode_label} Stock Shortlist · {active_tf}")
+    st.markdown(f"#### {mode_label} F&O Stock Pattern Results · {active_tf}" if admin else f"#### Completed-candle Stock Shortlist · {active_tf}")
     if admin:
         with st.expander("About precision ranking"):
             st.caption("Ranking uses technical, sector-relative, scanned-universe sector breadth, news and available option-chain evidence. Breadth covers the scanned universe only. Missing data is marked unavailable; the score is not a profit probability.")
