@@ -36,6 +36,7 @@ import numpy as np
 import pandas as pd
 
 import angel_data
+from first_candle_momentum import MONITOR
 
 log = logging.getLogger("imt.live")
 if not log.handlers:
@@ -98,6 +99,7 @@ class _Feed:
         self.last_touch = _time.time()
         self.subs: Dict[str, Tuple[str, str]] = {}    # ticker -> (angel symbol, token)
         self.by_token: Dict[str, str] = {}            # token -> ticker
+        self.viewer_symbols = set()  # scanner-only subscriptions must never add REST polling traffic
         self.unavailable: Dict[str, float] = {}       # ticker -> time we failed to resolve it
         self.quotes: Dict[str, dict] = {}
         self.ticks: Dict[str, deque] = {}
@@ -106,8 +108,12 @@ class _Feed:
     def touch(self) -> None:
         self.last_touch = _time.time()
 
-    def add(self, tickers: Iterable[str]) -> None:
+    def add(self, tickers: Iterable[str], *, monitor_only: bool = False) -> None:
         self.touch()
+        tickers = tuple(str(t).strip().upper() for t in tickers)
+        if not monitor_only:
+            with self.lock:
+                self.viewer_symbols.update(t for t in tickers if t)
         wanted = []
         now = _time.time()
         for t in tickers:
@@ -187,6 +193,7 @@ class _Feed:
             buf = self.ticks.setdefault(ticker, deque(maxlen=_TICK_BUFFER))
             if q["trade_ts"] is not None and is_market_open() and 0 <= now - q["trade_ts"] <= _STALE_AFTER_S:
                 buf.append((q["trade_ts"], float(ltp), q.get("volume")))
+            return q["trade_ts"]
 
     def _on_data(self, wsapp, message=None) -> None:
         try:
@@ -207,7 +214,31 @@ class _Feed:
                 "low": _div(message.get("low_price_of_the_day")),
                 "prev_close": _div(message.get("closed_price")),
             }
-            self._apply(ticker, float(raw) / _PRICE_DIV, ts, extra, message.get("volume_trade_for_the_day"), trade_ts=message.get("last_traded_timestamp"))
+            trade_ts = self._apply(ticker, float(raw) / _PRICE_DIV, ts, extra, message.get("volume_trade_for_the_day"), trade_ts=message.get("last_traded_timestamp"))
+            # Only valid SNAP_QUOTE exchange trade timestamps/volume are used by the new detector.
+            # No polling or extra market history API calls are made for it.
+            if (self.connected and self.mode == "websocket" and ticker in MONITOR.allowed
+                    and message.get("subscription_mode") == _MODE_QUOTE and message.get("exchange_type") == _NSE_CM):
+                try:
+                    recv = _time.time()
+                    bid = message.get("best_5_buy_data") or []
+                    ask = message.get("best_5_sell_data") or []
+                    spread = None
+                    if bid and ask:
+                        try:
+                            bp = max((p for x in bid if (p := _div(x.get("price"))) and p>0), default=None)
+                            ap = min((p for x in ask if (p := _div(x.get("price"))) and p>0), default=None)
+                            if bp and ap and ap >= bp:
+                                spread = (ap-bp)/((ap+bp)/2)*100
+                        except (TypeError, AttributeError, IndexError):
+                            pass
+                    MONITOR.ingest(ticker, trade_ts, float(raw)/_PRICE_DIV,
+                                   message.get("volume_trade_for_the_day"),
+                                   _div(message.get("average_traded_price")),
+                                   extra.get("prev_close"), spread, recv)
+                except Exception:
+                    # Detector failures must not interrupt the existing feed.
+                    log.debug("Momentum tick ignored", exc_info=True)
             self._check_idle()
         except Exception as exc:                      # never let a bad packet kill the socket thread
             self.last_error = f"tick parse error: {exc}"[:150]
@@ -265,6 +296,7 @@ class _Feed:
             sws = SmartWebSocketV2(jwt, key, client, feed_token)
 
         def on_open(wsapp):
+            MONITOR.reset()  # no continuous-candle assumptions across reconnects
             self.connected, self.mode = True, "websocket"
             log.info("Live WebSocket connected")
             self._send_subscribe(list(self.subs))
@@ -275,6 +307,7 @@ class _Feed:
 
         def on_close(wsapp, *args):
             self.connected = False
+            MONITOR.reset()
             log.info("Live WebSocket closed")
 
         sws.on_open, sws.on_data, sws.on_error, sws.on_close = on_open, self._on_data, on_error, on_close
@@ -291,7 +324,7 @@ class _Feed:
         end = _time.time() + seconds
         while _time.time() < end and not self.stop_flag:
             with self.lock:
-                items = list(self.subs.items())
+                items = [(t, info) for t, info in self.subs.items() if t in self.viewer_symbols]
             if not items:
                 _time.sleep(1.0)
                 continue
@@ -346,6 +379,13 @@ def subscribe(tickers: Iterable[str]) -> None:
     except Exception as exc:
         _feed.last_error = f"subscribe error: {exc}"[:150]
 
+
+def subscribe_momentum(tickers: Iterable[str]) -> None:
+    """Extend existing WebSocket only; no additional REST polling symbols."""
+    _feed.add(tickers, monitor_only=True)
+
+def momentum_connected() -> bool:
+    return _feed.connected and _feed.mode == "websocket"
 
 def get_quote(ticker: str) -> dict:
     _feed.touch()

@@ -3567,6 +3567,36 @@ def render_historical_tier_lab(key, universe, module_key):
             logging.getLogger("imt.analytics").exception("Historical tier analysis failed")
             st.warning("Historical candle data is unavailable for this selection.")
 
+def _render_first_candle_momentum(tickers) -> None:
+    """Private research shortlist, separate from completed-candle and subscriber results."""
+    if not _verified_private_admin():
+        return
+    from first_candle_momentum import MONITOR
+    import time as clock
+    @st.fragment(run_every=5.0)
+    def first_candle_panel():
+        if not _verified_private_admin():
+            st.rerun()
+        st.subheader("First Candle Momentum · Live 5m")
+        now = clock.time()
+        connected = live_feed.momentum_connected()
+        rows, coverage = MONITOR.snapshot(tickers, now, connected)
+        if not live_feed.is_market_open():
+            st.caption("Market closed. No live momentum shortlist.")
+        elif not connected:
+            st.caption("Live WebSocket unavailable. No stale or polling-based momentum signals.")
+        else:
+            st.caption(f"Fresh live trades: {coverage}/{len(tickers)} · refresh 5s · solid body ≥65%, directional close ≥80% · 5-minute expiry")
+            if rows:
+                shown = pd.DataFrame(rows)
+                shown["Ticker"] = shown["Ticker"].str.replace(".NS", "", regex=False)
+                st.dataframe(shown, width="stretch", hide_index=True)
+            else:
+                st.caption("No fresh solid-body momentum match yet.")
+            st.caption("Developing candles may invalidate before close. Sampled tick candles/value are proxies; missing RVOL is unavailable. Experimental research, not a trade instruction.")
+    first_candle_panel()
+
+
 def _private_render_daily_scanner_tab() -> None:
     if not _verified_private_admin():
         st.warning("Verified administrator access required.")
@@ -3626,6 +3656,8 @@ def _private_render_daily_scanner_tab() -> None:
             )
 
     selected_tickers = tuple(DEFAULT_FNO_TICKERS[:max_tickers])
+    if selected_tf == "5m" and latest_only:
+        _render_first_candle_momentum(selected_tickers)
 
     from market_data_service import get_service, daily_job
     service = get_service()
@@ -3833,6 +3865,8 @@ def _private_render_paid_fno_and_index_tab() -> None:
     with c3:
         lookback=st.selectbox("Momentum lookback (bars)",list(range(1,21)),index=9,key="paid_fno_lb")
     scan_mode=st.radio("F&O setup type",["Intraday","Positional"],horizontal=True,key="paid_fno_mode")
+    if _verified_private_admin() and scan_mode == "Intraday" and tf_choice == "5m":
+        _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]))
     if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
         st.info("Intraday mode is designed for 5m, 10m, 15m and 30m.")
     if scan_mode=="Positional" and tf_choice in {"5m","10m","15m"}:

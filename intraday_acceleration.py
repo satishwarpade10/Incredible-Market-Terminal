@@ -74,6 +74,36 @@ def _candidate(a, i, prior_close):
                     AccelerationInvalidation=round(l if sign==1 else h,2))
     return None
 
+def _opening_candidate(a, i, prior_close, slot_rvol):
+    """First seven completed 5m candles (09:20–09:50), actual same-slot history required."""
+    if not 0 <= i <= 6 or not np.isfinite(slot_rvol) or slot_rvol < 1.35:
+        return None
+    o,h,l,c,v = a[i]; rng=h-l
+    if rng<=0 or rng/l*100>7 or abs(c/prior_close-1)*100>7 or abs(c-o)/rng<.65:
+        return None
+    value=(h+l+c)/3*v/1e7
+    if value<1: return None
+    session=a[:i+1]
+    vwap=np.sum(session[:,4]*np.mean(session[:,1:4],axis=1))/session[:,4].sum()
+    for side,sign in (("LONG",1),("SHORT",-1)):
+        movement=sign*(c/o-1)*100
+        cp=(c-l)/rng if sign==1 else (h-c)/rng
+        if not .25<=movement<=2.5 or cp<.80 or sign*(c-vwap)<=0: continue
+        # For the opening candle use the actual open, not the overnight gap.
+        previous=a[max(0,i-3):i]
+        trigger=o if i==0 else (previous[:,1].max() if sign==1 else previous[:,2].min())
+        if sign*(c-trigger)<=0: continue
+        if i>=2 and sign*(previous[-1,3]/previous[0,0]-1)*100>.65: continue
+        local=v/previous[:,4].mean() if i else np.nan
+        return dict(Direction=side, AccelerationPriority=3, AccelerationMode="OPENING SOLID BODY 5m",
+                    AccelerationScore=round(min(99,60+20*abs(c-o)/rng+10*cp+3*min(slot_rvol,3)),1),
+                    AccelerationLocalRVOL=round(local,2), AccelerationValueCr=round(value,2),
+                    AccelerationMovePct=round(movement,2), AccelerationWindowMin=5, WatchOnly=0,
+                    AccelerationVWAPProxy=round(vwap,2), AccelerationTrigger=round(trigger,2),
+                    AccelerationInvalidation=round(l if sign==1 else h,2))
+    return None
+
+
 def latest_acceleration(df, tf="5m", now=None, *, prior_close=None):
     """Return current candidate at captured cutoff; previous close may be given for offline replay.
     Otherwise use previous session final 5m close (proxy, only if last slot exists).
@@ -99,7 +129,7 @@ def latest_acceleration(df, tf="5m", now=None, *, prior_close=None):
     if not len(expected) or not ixday.equals(expected) or end>day+pd.Timedelta(hours=15,minutes=30):
         return None
     a=d.loc[today].apply(pd.to_numeric,errors="coerce").to_numpy(float)
-    if (len(a)<9 or not np.isfinite(a).all() or (a[:,4]<=0).any()
+    if (len(a)<1 or not np.isfinite(a).all() or (a[:,4]<=0).any()
         or (a[:,:4]<=0).any() or (a[:,1]<a[:,[0,2,3]].max(axis=1)).any()
         or (a[:,2]>a[:,[0,1,3]].min(axis=1)).any()):
         return None
@@ -110,18 +140,22 @@ def latest_acceleration(df, tf="5m", now=None, *, prior_close=None):
     if not np.isfinite(prior_close) or prior_close<=0:
         return None
     i=len(a)-1
-    x=_candidate(a,i,prior_close)
+    def slot_rvol(j):
+        slot=(ix.hour*60+ix.minute)==(ixday[j].hour*60+ixday[j].minute)
+        past=pd.to_numeric(d.loc[slot & ~today,"Volume"],errors="coerce").tail(20)
+        past=past[np.isfinite(past)&(past>0)]
+        return a[j,4]/past.mean() if len(past)>=5 else np.nan
+    def candidate(j):
+        return _opening_candidate(a,j,prior_close,slot_rvol(j)) if j<=6 else _candidate(a,j,prior_close)
+    x=candidate(i)
     if not x: return None
-    # Stop repeated promotion within 15 minutes of same-direction confirmation.
-    if x["AccelerationPriority"]==2:
-        for j in range(max(8,i-3),i):
-            old=_candidate(a,j,prior_close)
-            if old and old["AccelerationPriority"]==2 and old["Direction"]==x["Direction"]:
+    # Stop repeated same-direction fresh promotions for 15 min. Existing later logic unchanged.
+    if x["AccelerationPriority"]>=2:
+        for j in range(max(0,i-3),i):
+            old=candidate(j)
+            if old and old["AccelerationPriority"]>=2 and old["Direction"]==x["Direction"]:
                 return None
-    slot=(ix.hour*60+ix.minute)==(ixday[-1].hour*60+ixday[-1].minute)
-    past=pd.to_numeric(d.loc[slot & ~today,"Volume"],errors="coerce").tail(20)
-    past=past[np.isfinite(past)&(past>0)]
-    x["AccelerationSlotRVOL"]=round(a[i,4]/past.mean(),2) if len(past)>=5 else np.nan
+    x["AccelerationSlotRVOL"]=round(slot_rvol(i),2)
     x["AccelerationSignalIST"]=end.strftime("%Y-%m-%d %H:%M IST")
     x["Timestamp_dt"]=d.index[-1]
     x["Close"]=round(a[i,3],2)
