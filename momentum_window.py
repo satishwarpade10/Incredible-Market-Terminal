@@ -7,10 +7,11 @@ an invented exit price. All mutations occur under the caller's monitor lock.
 """
 from __future__ import annotations
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time
 from math import isfinite
 from zoneinfo import ZoneInfo
+from institutional_context import context_adjustment
 
 IST = ZoneInfo("Asia/Kolkata")
 ENTRY_MAX = 300
@@ -45,6 +46,7 @@ class Move:
     review20_at: float | None = None
     review30: float | None = None
     review30_at: float | None = None
+    context: dict = field(default_factory=dict)
 
     def signed(self, price):
         return self.side*(price/self.reference-1)*100
@@ -126,11 +128,20 @@ class Move:
         stamp=lambda t:datetime.fromtimestamp(t,IST).strftime("%H:%M:%S") if t is not None else None
         # No new live value on interrupted feed: last known quote has its own timestamp.
         alert_at=self.end if self.end is not None else (self.detected+REVIEW if self.stage=="20-minute review" else None)
+        adjustment=context_adjustment(self.side,self.context)
         return {"Ticker":self.ticker,"Direction":"Rising" if self.side==1 else "Falling",
                 "Stage":self.stage,"Observed at":stamp(self.detected),"Age (sec)":duration,
                 "Reference cash (₹)":round(self.reference,2),"Last cash (₹)":round(self.observed,2),
                 "Last trade":stamp(self.last),"Alert at":stamp(alert_at),"Cash move (%)":round((self.observed/self.reference-1)*100,3),
                 "Score":round(self.priority,2),"Cash spread (%)":round(self.spread,4),
+                "Shadow context score":round(self.priority+adjustment,2),
+                "Shadow adjustment":adjustment,
+                "Market-relative (pp)":self.context.get("market_pp"),
+                "Sector-relative (pp)":self.context.get("sector_pp"),
+                "Market peer count":self.context.get("market_peers"),
+                "Sector peer count":self.context.get("sector_peers"),
+                "Displayed depth imbalance":self.context.get("depth"),
+                "Depth observations":self.context.get("depth_samples"),
                 "Cash move milestone (%)":round(self.milestone,3),
                 "MFE (%)":round(self.best,3),"MAE (%)":round(self.worst,3),
                 "20m directional (%)":None if self.review20 is None else round(self.review20,3),
@@ -191,7 +202,7 @@ class WindowBook:
         # Starting point is an experimental measured-move milestone derived
         # from the initial observed impulse. It is not a predicted target.
         milestone=max(.60,1.5*max(a.get("move",0),a.get("bucket_move",0)))
-        self.moves[ticker]=Move(ticker,a["side"],now,a["start"],a["trigger"],price,price,state.last_ts,priority,spread,milestone=milestone)
+        self.moves[ticker]=Move(ticker,a["side"],now,a["start"],a["trigger"],price,price,state.last_ts,priority,spread,milestone=milestone,context=dict(a.get("institutional_context",{})))
         self.seen[key]=now
 
     def tick(self,ticker,ts,price,spread,vwap):

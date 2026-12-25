@@ -414,7 +414,7 @@ def start_service(fin):
         try:
             from first_candle_momentum import MONITOR
             import live_feed
-            MONITOR.start(fin.DEFAULT_FNO_TICKERS, live_feed)
+            MONITOR.start(fin.DEFAULT_FNO_TICKERS, live_feed, fin.SECTOR_BY_SYMBOL)
         except Exception:
             LOG.exception('First candle monitor unavailable; existing candle scheduler continues')
         from historical_service import start_history_service

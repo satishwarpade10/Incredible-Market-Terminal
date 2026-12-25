@@ -12,6 +12,7 @@ import logging
 import threading
 from zoneinfo import ZoneInfo
 from momentum_window import WindowBook
+from institutional_context import aligned_return, PeerContext, sustained_depth
 
 IST = ZoneInfo('Asia/Kolkata')
 BODY_MIN = .65
@@ -77,8 +78,9 @@ class State:
         self.last_ts = None; self.cum = None; self.day = None
         self.vwap = None; self.prior = None; self.spread = None
         self.active = None; self.cooldown = {}; self.last_evaluated = None
+        self.depth_samples = deque(maxlen=120)
 
-    def ingest(self, ts, p, cum, vwap, prior, spread):
+    def ingest(self, ts, p, cum, vwap, prior, spread, depth=None):
         day = _at(ts).date()
         if self.day != day:
             self.__init__(); self.day=day
@@ -96,13 +98,15 @@ class State:
         # A gap over 75 seconds invalidates continuity and cannot create a trigger.
         continuous = prev is not None and 0 <= ts-prev <= 75
         if not continuous and not opening:
-            self.bars.clear(); self.active=None; delta=0
+            self.bars.clear(); self.depth_samples.clear(); self.active=None; delta=0
         if not self.bars or self.bars[-1].start != start:
             covered = opening or (continuous and int(prev)//60*60 == start-60 and ts-start<=10 and prev>=start-15)
             self.bars.append(Bar(start,ts,ts,p,p,p,p,delta,delta*p,covered=covered))
         else:
             self.bars[-1].add(ts,p,delta)
         self.last_ts=ts; self.cum=cum; self.vwap=vwap; self.prior=prior; self.spread=spread
+        # Store only actual cumulative-volume advances; quote-only repeats cannot inflate evidence.
+        if delta>0: self.depth_samples.append((ts,depth))
 
     def _qualify(self, now):
         if len(self.bars)<2 or self.last_ts is None or not 0<=now-self.last_ts<=STALE_SECS:
@@ -193,10 +197,12 @@ class State:
 class Monitor:
     def __init__(self):
         self.lock=threading.RLock(); self.allowed=set(); self.states={}; self.rows=[]; self.asof=None
-        self.thread=None; self.stop=threading.Event(); self.windows=WindowBook()
+        self.thread=None; self.stop=threading.Event(); self.windows=WindowBook(); self.sectors={}
 
-    def configure(self,tickers):
-        with self.lock: self.allowed={str(t).strip().upper() for t in tickers}
+    def configure(self,tickers,sectors=None):
+        with self.lock:
+            self.allowed={str(t).strip().upper() for t in tickers}
+            if sectors is not None: self.sectors=dict(sectors)
 
     def reset(self):
         with self.lock:
@@ -204,7 +210,7 @@ class Monitor:
             self.windows.reset(clock.time())
             self.states.clear(); self.rows=[]; self.asof=None
 
-    def ingest(self,ticker,ts,p,cum,vwap,prior,spread=None,recv=None):
+    def ingest(self,ticker,ts,p,cum,vwap,prior,spread=None,recv=None,depth=None):
         if ticker not in self.allowed: return
         try:
             ts=float(ts); p=float(p); cum=int(cum); recv=float(recv if recv is not None else ts)
@@ -217,7 +223,7 @@ class Monitor:
             if state is None:
                 state=self.states[ticker]=State()
             previous_cum=state.cum
-            state.ingest(ts,p,cum,vwap,prior,spread)
+            state.ingest(ts,p,cum,vwap,prior,spread,depth)
             if state.last_ts==ts and state.cum==cum and (previous_cum is None or cum>previous_cum):
                 self.windows.tick(ticker,ts,p,spread,vwap)
 
@@ -227,11 +233,23 @@ class Monitor:
             if not connected or not _market(now):
                 if self.windows.moves:self.windows.reset(now)
                 return
+            day=_at(now)
+            boundary=int(now)//60*60
+            session_open=int(day.replace(hour=9,minute=15,second=0,microsecond=0).timestamp())
+            returns={}
             for ticker,s in self.states.items():
-                if s.day!=_at(now).date(): continue
+                if ticker in self.allowed and s.day==day.date():
+                    r=aligned_return(s,boundary,session_open,now)
+                    if r is not None: returns[ticker]=r
+            peers=PeerContext(self.allowed,self.sectors,returns)
+            for ticker,s in self.states.items():
+                if ticker not in self.allowed or s.day!=day.date(): continue
                 a=s.evaluate(now)
                 self.windows.evaluate(ticker,s,a,now)
                 if a:
+                    context=peers.relative(ticker)
+                    context["depth"],context["depth_samples"]=sustained_depth(s.depth_samples,now)
+                    a["institutional_context"]=context
                     self.windows.consider(ticker,a,s,now)
                     self.rows.append(dict(Ticker=ticker,Direction='BULLISH' if a['side']==1 else 'BEARISH',
                         **{'Signal (IST)':_at(a['detected']).strftime('%H:%M:%S'),'Age (sec)':int(now-a['start']),
@@ -263,8 +281,8 @@ class Monitor:
         with self.lock:
             return [dict(r) for r in self.windows.history if r["Ticker"] in wanted]
 
-    def start(self,tickers,feed):
-        self.configure(tickers)
+    def start(self,tickers,feed,sectors=None):
+        self.configure(tickers,sectors)
         with self.lock:
             if self.thread and self.thread.is_alive(): return
             def loop():

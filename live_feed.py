@@ -37,6 +37,7 @@ import pandas as pd
 
 import angel_data
 from first_candle_momentum import MONITOR
+from institutional_context import parse_book
 
 log = logging.getLogger("imt.live")
 if not log.handlers:
@@ -221,21 +222,13 @@ class _Feed:
                     and message.get("subscription_mode") == _MODE_QUOTE and message.get("exchange_type") == _NSE_CM):
                 try:
                     recv = _time.time()
-                    bid = message.get("best_5_buy_data") or []
-                    ask = message.get("best_5_sell_data") or []
-                    spread = None
-                    if bid and ask:
-                        try:
-                            bp = max((p for x in bid if (p := _div(x.get("price"))) and p>0), default=None)
-                            ap = min((p for x in ask if (p := _div(x.get("price"))) and p>0), default=None)
-                            if bp and ap and ap >= bp:
-                                spread = (ap-bp)/((ap+bp)/2)*100
-                        except (TypeError, AttributeError, IndexError):
-                            pass
+                    book = parse_book(message, _PRICE_DIV)
+                    spread = book.spread if book else None
+                    depth = book.imbalance if book else None
                     MONITOR.ingest(ticker, trade_ts, float(raw)/_PRICE_DIV,
                                    message.get("volume_trade_for_the_day"),
                                    _div(message.get("average_traded_price")),
-                                   extra.get("prev_close"), spread, recv)
+                                   extra.get("prev_close"), spread, recv, depth=depth)
                 except Exception:
                     # Detector failures must not interrupt the existing feed.
                     log.debug("Momentum tick ignored", exc_info=True)

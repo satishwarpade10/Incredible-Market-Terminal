@@ -3667,7 +3667,18 @@ def _render_first_candle_momentum(tickers, module_key=None) -> None:
                 active=MONITOR.window_snapshot(tickers,now,connected)
                 hist=MONITOR.window_history(tickers)
                 if active:
-                    st.dataframe(pd.DataFrame(active),width="stretch",hide_index=True)
+                    research_active=pd.DataFrame(active)
+                    # Alternate institutional-style context ranking is shadow-only.
+                    # Customer ranking, eligibility, exit review and entitlements are unchanged.
+                    research_active["Baseline order"]=range(1,len(research_active)+1)
+                    fresh_research=research_active.loc[research_active["Stage"].eq("Fresh")].sort_values(
+                        ["Shadow context score","Baseline order"],ascending=[False,True])
+                    if not fresh_research.empty:
+                        fresh_research=fresh_research.copy()
+                        fresh_research["Shadow rank"]=range(1,len(fresh_research)+1)
+                        st.caption("Shadow rank: observable F&O peer strength and persistent displayed cash depth. Experimental; not FII/DII identity or option-contract liquidity.")
+                        st.dataframe(fresh_research,width="stretch",hide_index=True)
+                    st.dataframe(research_active,width="stretch",hide_index=True)
                 if hist:
                     research=pd.DataFrame(hist)
                     st.dataframe(research.tail(100),width="stretch",hide_index=True)
