@@ -361,6 +361,7 @@ SIGNAL_COLUMNS: List[str] = [
     "RedLegPct",
     "RecapturePct",
     "VolVsRunBars",
+    *scanner_engine.ACCELERATION_FIELDS,
 ]
 
 OPEN_RSS_FEEDS: List[Tuple[str, str]] = [
@@ -924,6 +925,7 @@ def _compute_pattern_signals(
     config: ScannerConfig,
     candidate_indices: Optional[pd.DatetimeIndex] = None,
     source_label: str = "live_scanner",
+    live_cutoff=None,
 ) -> pd.DataFrame:
     """Entry-candle scanner (scanner_engine.detect): strong candle out of a base/pullback,
     pivot bounce/reclaim, normal candle <= 7%; separate confirmed spike route. Long and short."""
@@ -937,7 +939,15 @@ def _compute_pattern_signals(
         if not positions:
             return pd.DataFrame(columns=SIGNAL_COLUMNS)
     rows: List[dict] = []
-    for s in scanner_engine.detect(work, timeframe, positions=positions):
+    signals = scanner_engine.detect(work, timeframe, positions=positions)
+    if timeframe == "5m" and source_label == "live_intraday" and live_cutoff is not None:
+        extra = scanner_engine.latest_acceleration(work, timeframe, live_cutoff)
+        if extra is not None and extra["Timestamp_dt"] == work.index[-1]:
+            # Exactly one row for the current candle; no changes to historical scans.
+            last = next((s for s in signals if s["Timestamp_dt"] == work.index[-1]), None)
+            signals = [s for s in signals if s["Timestamp_dt"] != work.index[-1]]
+            signals.append(scanner_engine.merge_live(last, extra))
+    for s in signals:
         rows.append({
             "Ticker": ticker, "Timeframe": timeframe,
             "Timestamp": s["Timestamp_dt"].strftime(
@@ -956,6 +966,7 @@ def _compute_pattern_signals(
             "PriorRedRun": s.get("PriorRedRun", 0), "RedLegScore": s.get("RedLegScore", np.nan),
             "RedLegPct": s.get("RedLegPct", np.nan), "RecapturePct": s.get("RecapturePct", np.nan),
             "VolVsRunBars": s.get("VolVsRunBars", np.nan),
+            **{k: s.get(k, np.nan) for k in scanner_engine.ACCELERATION_FIELDS},
         })
     return pd.DataFrame(rows, columns=SIGNAL_COLUMNS)
 
@@ -976,6 +987,11 @@ def scan_timeframe_candles(
             continue
 
         if timeframe in {"5m", "30m"} and use_latest:
+            if timeframe == "5m":
+                # Freeze at actual scheduled cutoff; avoid promoting a forming 5m bar.
+                df = scanner_engine.completed_bars(df, timeframe, now_ist)
+                if df.empty:
+                    continue
             live_bar = _prepare_live_intraday_bars(
                 df,
                 now_ist=now_ist,
@@ -990,6 +1006,7 @@ def scan_timeframe_candles(
                 config=config,
                 candidate_indices=live_bar.index,
                 source_label="live_intraday",
+                live_cutoff=now_ist,
             )
         elif use_latest:
             cand_idx = df.index[-config.recent_bars_fallback :]
@@ -2507,8 +2524,10 @@ _COMPACT_RENAME = {"TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL"
                    "Target2R": "T2", "RewardRisk": "R:R", "RiskPct": "Risk%", "TechnicalEvidence": "Why",
                    "PremiumTier": "Tier", "MomentumSpike": "Spike", "PriceActionScore": "PA",
                    "EntryPattern": "Pattern", "StructureScore": "Str", "TierChecks": "Checks",
-                   "PriorRedRun": "Run", "RedLegScore": "Leg"}
-_COMPACT_ORDER = ["Ticker", "Direction", "Timeframe", "Tier", "Spike", "Pattern", "Grade", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
+                   "PriorRedRun": "Run", "RedLegScore": "Leg",
+                   "AccelerationMode": "5m Momentum", "AccelerationSignalIST": "5m Signal Time",
+                   "AccelerationLocalRVOL": "Local RVOL"}
+_COMPACT_ORDER = ["Ticker", "Direction", "Timeframe", "5m Momentum", "5m Signal Time", "Local RVOL", "Tier", "Spike", "Pattern", "Grade", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
                   "R:R", "Risk%", "Qty", "Why"]
 
 
@@ -2554,6 +2573,8 @@ def _render_scan_table(df: pd.DataFrame, key: str, module_key=None) -> None:
         keep = df["Grade"].isin(["A", "B"])
         if "PremiumTier" in df.columns:
             keep = keep | (pd.to_numeric(df["PremiumTier"], errors="coerce").fillna(0) >= 1)
+        if "AccelerationPriority" in df.columns:
+            keep |= pd.to_numeric(df["AccelerationPriority"], errors="coerce").fillna(0).gt(0)
         view = df[keep]
         hidden = len(df) - len(view)
         if view.empty:
@@ -2562,7 +2583,9 @@ def _render_scan_table(df: pd.DataFrame, key: str, module_key=None) -> None:
             st.caption(f"{len(view)} shown, {hidden} lower-grade (C) hidden.")
     if not view.empty:
         st.dataframe(_direction_style(_compact_trade_view(view, float(risk_amount))), width='stretch', hide_index=True)
-        st.caption("Tier 3 = HCLTECH-type red-leg reversal (top priority): Run = consecutive opposite-colour candles before "
+        if "AccelerationPriority" in view.columns and pd.to_numeric(view["AccelerationPriority"], errors="coerce").fillna(0).gt(0).any():
+            st.caption("5m Early Momentum comes first, then Pre-Spike Watch (not an entry), then original tiers. Local RVOL is not same-slot RVOL. Watch-only has no trade plan.")
+        st.caption("Tier 3 = HCLTECH-type red-leg reversal (highest original tier): Run = consecutive opposite-colour candles before "
                    "the entry candle, Leg = how completely the entry candle recaptured that leg (0-100).")
         st.caption("Entry = signal candle close (place the order on the next bar). Qty = shares so a stop-out "
                    "loses about your risk amount; round to lot size for F&O. Score is evidence, not win probability.")
@@ -2937,7 +2960,7 @@ def _scan_custom_universe_core(
 
         ev = None
         if use_new:
-            ev = scanner_engine.evaluate(df, interval, engine_kind, daily_bias.get(tkr), sector_ctx=sector_ctx_map.get(tkr))
+            ev = scanner_engine.evaluate(df, interval, engine_kind, daily_bias.get(tkr), sector_ctx=sector_ctx_map.get(tkr), live_cutoff=scan_cutoff)
             if ev is None:
                 continue
 
@@ -3424,7 +3447,8 @@ def _subscriber_research_projection(df, *, snapshot=False):
     """Keep the original row order and exact model values. Never expose trade plans."""
     columns = ("Index Name", "Ticker", "Timeframe", "IndicatorTimeframe", "PremiumTier",
         "EntryPattern", "CandleSetup", "TechnicalScore", "PrecisionScore", "Grade",
-        "MomentumSpike", "PriceActionScore", "StructureScore", "PriorRedRun", "RedLegScore",
+        "MomentumSpike", "AccelerationMode", "AccelerationSignalIST", "AccelerationLocalRVOL", "AccelerationSlotRVOL", "AccelerationScore",
+        "PriceActionScore", "StructureScore", "PriorRedRun", "RedLegScore",
         "RefSimilarity", "BodyRatioPct", "CandleRangePct", "PPFillPct", "PPScore",
         "Close", "PreviousCandleMove", "SignalCandleTimeIST", "MarketDataStatus",
         "DayChgPct", "MomentumReturnPct", "RelativeVolume20", "RSI14", "ATR14", "SMA20", "SMA50", "SMA200",
@@ -3694,7 +3718,7 @@ def _private_render_daily_scanner_tab() -> None:
         table_df = df_view
         table_cfg = None
     else:
-        compact_cols = [c for c in ("Ticker", "PremiumTier", "MomentumSpike", "Pattern", "Close", "StopLoss", "Target1R", "Grade")
+        compact_cols = [c for c in ("Ticker", "AccelerationMode", "AccelerationSignalIST", "AccelerationLocalRVOL", "PremiumTier", "MomentumSpike", "Pattern", "Close", "StopLoss", "Target1R", "Grade")
                         if c in df_view.columns]
         table_df = df_view[compact_cols].copy()
         table_df["Ticker"] = table_df["Ticker"].astype(str).str.replace(".NS", "", regex=False)

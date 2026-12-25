@@ -66,6 +66,8 @@ from threading import RLock
 import numpy as np
 import pandas as pd
 
+from intraday_acceleration import latest_acceleration, merge_live, FIELDS as ACCELERATION_FIELDS
+
 IST = "Asia/Kolkata"
 INTRADAY_TFS = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "1h": 60, "4h": 240}
 MIN_BARS = 32
@@ -610,7 +612,16 @@ def rank_scan(df: pd.DataFrame) -> pd.DataFrame:
     """Final scanner order: Tier 3 red-leg reversal first; momentum spikes preferred within each tier; then score and volume."""
     if df is None or df.empty or "TechnicalScore" not in df.columns:
         return df
+    # The new live 5m route is a separate priority; existing tier order is unchanged for all other rows.
     keys = [k for k in ("PremiumTier", "MomentumSpike", "TechnicalScore", "RelativeVolume20") if k in df.columns]
+    if "AccelerationPriority" in df.columns:
+        priority = pd.to_numeric(df["AccelerationPriority"], errors="coerce").fillna(0)
+        if priority.gt(0).any():
+            df = df.copy()
+            df["_accel_priority_sort"] = priority
+            df["_accel_score_sort"] = pd.to_numeric(df.get("AccelerationScore", pd.Series(0, index=df.index)), errors="coerce").where(priority.gt(0), 0).fillna(0)
+            order = ["_accel_priority_sort", "_accel_score_sort"] + keys
+            return df.sort_values(order, ascending=False, na_position="last", kind="stable").drop(columns=order[:2]).reset_index(drop=True)
     return df.sort_values(by=keys, ascending=[False] * len(keys), na_position="last").reset_index(drop=True)
 
 
@@ -1211,12 +1222,17 @@ def detect(df: pd.DataFrame, tf: str, positions: Optional[List[int]] = None,
 
 
 def evaluate(df: pd.DataFrame, tf: str, kind: str = "swing",
-             daily_bias: Optional[str] = None, sector_ctx: Optional[Dict] = None) -> Optional[Dict]:
-    """Entry-candle setup on the LAST closed bar, or None. (kind kept for compatibility.)"""
+             daily_bias: Optional[str] = None, sector_ctx: Optional[Dict] = None,
+             live_cutoff=None) -> Optional[Dict]:
+    """Original setup plus optional 5m live research route. Historical/backtest detect is unchanged."""
+    acceleration = None
+    if tf == "5m" and kind == "intraday" and live_cutoff is not None:
+        acceleration = latest_acceleration(df, tf, live_cutoff)
+        df = completed_bars(df, tf, live_cutoff)
     rows = detect(df, tf, positions=[-1], daily_bias=daily_bias, sector_ctx=sector_ctx)
-    if not rows:
+    r = merge_live(rows[0] if rows else None, acceleration)
+    if r is None:
         return None
-    r = rows[0]
     r.pop("Timestamp_dt", None)
     return r
 
@@ -1356,3 +1372,4 @@ def backtest_entries(df: pd.DataFrame, tf: str, min_score: float = MIN_SCORE,
 #  * Sectors with fewer than 4 scanned members (and "Diversified"/"Unclassified") get NO adjustment.
 #  * New columns: ScanSector, SecContextStatus, SecDayMovePct, SecBarMovePct, SecBreadthPct,
 #    StockVsSecDayPct, VwapRelPct, DayRangePosPct, SecScoreAdj.
+
