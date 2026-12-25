@@ -3263,25 +3263,25 @@ def _paid_analytics_access(module_key):
 
 def render_objective_analytics(key, universe, default_timeframe="1d", historical=False, module_key=None):
     """User-selected universe and optional factual numeric filters, alphabetical output."""
-    st.caption("Select securities and filters yourself. Results are descriptive market data, not a ranked list of investment opportunities.")
-    whole_universe = bool(module_key and st.checkbox("Screen the full module universe (your selected numerical filters)", value=False, key=f"{key}_full_universe"))
+    st.caption("Choose stocks to view completed-candle prices and market changes.")
+    whole_universe = bool(module_key and st.checkbox("View all available securities", value=False, key=f"{key}_full_universe"))
     if whole_universe:
         symbols = tuple(sorted(set(universe)))
-        st.caption(f"You selected all {len(symbols)} securities. Full-universe data is prepared in batches; the first load may be slower.")
+        st.caption(f"{len(symbols)} securities · first load may take longer.")
     else:
         symbols = tuple(sorted(st.multiselect("Select securities (up to 10)", sorted(set(universe)), default=[], max_selections=10, key=f"{key}_symbols")))
     tfs = ["1d", "1w", "1mo"] if historical else PAID_FNO_TIMEFRAMES
     tf = st.selectbox("Candle timeframe", tfs, index=tfs.index(default_timeframe), key=f"{key}_tf")
     if not symbols:
-        st.info("Choose the securities you want to examine. No securities are selected by the platform.")
+        st.info("Choose one or more stocks to see market data.")
         return
-    filter_metric = st.selectbox("Optional numeric filter", ["None", "Close", "Change (%)", "Volume", "RSI 14", "SMA 20", "SMA 50", "SMA 200"], key=f"{key}_filter_metric")
+    filter_metric = st.selectbox("Filter by market value (optional)", ["None", "Close", "Change (%)", "Volume", "RSI 14", "SMA 20", "SMA 50", "SMA 200"], key=f"{key}_filter_metric")
     operator, limit = "At or above", 0.0
     if filter_metric != "None":
         operator = st.radio("Filter condition", ["At or above", "At or below"], horizontal=True, key=f"{key}_filter_op")
         limit = st.number_input("Your filter value", value=0.0, key=f"{key}_filter_value_{filter_metric}")
-    chart_symbol = st.selectbox("Chart / historical data symbol", list(symbols), key=f"{key}_chart_symbol")
-    show_chart = st.toggle("Show candlestick chart and historical data", value=historical, key=f"{key}_chart_toggle")
+    show_chart = st.toggle("View price chart", value=historical, key=f"{key}_chart_toggle")
+    chart_symbol = st.selectbox("Choose chart stock", list(symbols), key=f"{key}_chart_symbol") if show_chart else symbols[0]
 
     @st.fragment(run_every=15.0)
     def show_data():
@@ -3311,9 +3311,15 @@ def render_objective_analytics(key, universe, default_timeframe="1d", historical
             values = pd.to_numeric(view[filter_metric], errors="coerce")
             matches = values.ge(limit) if operator == "At or above" else values.le(limit)
             view = view.loc[matches & view["Data status"].eq("Latest completed candle")]
-        st.dataframe(view, width="stretch", hide_index=True)
-        st.caption(f"{len(view)} of {len(table)} selected securities shown. Symbols are alphabetical; no quality or trade ranking.")
-        st.download_button("Download displayed market data CSV", view.to_csv(index=False).encode("utf-8"), file_name=f"{key}_{tf}_market_data.csv", mime="text/csv", key=f"{key}_csv")
+        from customer_view import project_objective
+        _render_customer_cards(project_objective(view), f"{key}_market", download_name=f"{key}_{tf}_market_data.csv")
+        st.caption("Selected securities · alphabetical order · market data may be delayed.")
+        with st.expander("Market statistics (optional)", expanded=False):
+            # This is user-selected factual OHLCV/statistics, not an internal screener explanation.
+            factual_cols = [c for c in ("Symbol", "Candle end (IST)", "Data status", "Open", "High", "Low", "Close", "Volume", "Change (%)", "SMA 20", "SMA 50", "SMA 200", "RSI 14") if c in view]
+            st.dataframe(view.loc[:, factual_cols], width="stretch", hide_index=True)
+            st.download_button("Download market statistics CSV", view.loc[:, factual_cols].to_csv(index=False).encode("utf-8"),
+                file_name=f"{key}_{tf}_market_statistics.csv", mime="text/csv", key=f"{key}_statistics_csv")
         _render_watchlist_price_alerts(table, key, list(symbols))
         if show_chart:
             bars = bars_by_symbol.get(chart_symbol)
@@ -3339,7 +3345,7 @@ def render_paid_fno_and_index_tab() -> None:
         plans=[("F&O Analytics Monthly", "₹2,000 / month", "Monthly analytics access"),
                ("F&O Analytics 6 Months", "₹4,000 / 6 months", "Six-month analytics access"),
                ("F&O Analytics Annual", "₹6,000 / year", "Annual analytics access")]):
-        st.caption("Live ranked model research is not enabled for subscribers. This subscription provides the analytics tools shown below.")
+        st.caption("Choose securities to explore market data with your active subscription.")
         render_objective_analytics("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, module_key="fno_index")
         render_historical_tier_lab("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, "fno_index")
 
@@ -3379,7 +3385,7 @@ def render_paid_swing_trading_tab() -> None:
         plans=[("Price Trend Monthly", "₹1,000 / month", "Monthly analytics access"),
                ("Price Trend 6 Months", "₹3,000 / 6 months", "Six-month analytics access"),
                ("Price Trend Annual", "₹5,000 / year", "Annual analytics access")]):
-        st.caption("Live ranked model research is not enabled for subscribers. This subscription provides the analytics tools shown below.")
+        st.caption("Choose securities to explore market data with your active subscription.")
         render_objective_analytics("trend_analytics", SWING_CANDIDATE_TICKERS, historical=True, module_key="swing")
         render_historical_tier_lab("trend_analytics", SWING_CANDIDATE_TICKERS, "swing")
 
@@ -3391,7 +3397,7 @@ def render_paid_investment_tab() -> None:
     if _render_subscription_gate(module_key="investment", title="Long-Term Market Analytics",
         subtitle="User-selected historical price data, moving averages and descriptive statistics.",
         plans=[("Long-Term Analytics Annual", "₹5,000 / year", "Annual analytics access")]):
-        st.caption("Live ranked model research is not enabled for subscribers. This subscription provides the analytics tools shown below.")
+        st.caption("Choose securities to explore market data with your active subscription.")
         render_objective_analytics("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, default_timeframe="1w", historical=True, module_key="investment")
         render_historical_tier_lab("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, "investment")
 
@@ -3444,26 +3450,47 @@ def _verified_live_research(module_key):
 
 
 def _subscriber_research_projection(df, *, snapshot=False):
-    """Keep the original row order and exact model values. Never expose trade plans."""
-    columns = ("Index Name", "Ticker", "Timeframe", "IndicatorTimeframe", "PremiumTier",
-        "EntryPattern", "CandleSetup", "TechnicalScore", "PrecisionScore", "Grade",
-        "MomentumSpike", "AccelerationMode", "AccelerationSignalIST", "AccelerationLocalRVOL", "AccelerationSlotRVOL", "AccelerationScore",
-        "PriceActionScore", "StructureScore", "PriorRedRun", "RedLegScore",
-        "RefSimilarity", "BodyRatioPct", "CandleRangePct", "PPFillPct", "PPScore",
-        "Close", "PreviousCandleMove", "SignalCandleTimeIST", "MarketDataStatus",
-        "DayChgPct", "MomentumReturnPct", "RelativeVolume20", "RSI14", "ATR14", "SMA20", "SMA50", "SMA200",
-        "MACDHistogram", "FromHighPct", "SecDayMovePct", "SecBarMovePct", "SecBreadthPct",
-        "StockVsSecDayPct", "VwapRelPct", "DayRangePosPct", "ScanSector", "SecContextStatus")
-    if df is None:
-        return pd.DataFrame()
-    keep = [c for c in columns if c in df.columns]
-    if snapshot:
-        keep += [c for c in df.columns if re.fullmatch(r"Ret_\d+d_Pct", str(c)) and c not in keep]
-    view = df.loc[:, keep].copy().reset_index(drop=True)
-    view.attrs = {}  # No private metadata travels with the rendered projection.
-    return view.rename(columns={"PremiumTier":"Tier", "EntryPattern":"Pattern", "TechnicalScore":"Technical Pattern Score",
-        "Close":"Close (₹)", "SignalCandleTimeIST":"Pattern Candle Time (IST)",
-        "PreviousCandleMove":"Previous Candle Move", "MomentumSpike":"Momentum Spike"})
+    """The customer's server-side allowlist; never render internal model attributes."""
+    from customer_view import project_shortlist
+    return project_shortlist(df, snapshot=snapshot)
+
+
+def _render_customer_cards(view, key, *, download_name=None, search=True):
+    """A responsive, paginated view with an identical safe CSV projection."""
+    from customer_view import cards_html
+    if view is None or view.empty:
+        st.info("No stocks to display yet.")
+        return
+    shown = view
+    if search and len(view) > 8:
+        query = st.text_input("Find a stock", placeholder="Search by symbol", key=f"{key}_customer_search").strip()
+        if query:
+            shown = view.loc[view["Stock"].str.contains(query, case=False, regex=False, na=False)]
+        move_col = next((c for c in ("Candle move (%)", "Close change (%)") if c in shown), None)
+        if move_col:
+            movement = st.radio("Price movement", ["All", "Rising", "Falling"], horizontal=True, key=f"{key}_customer_movement")
+            moves = pd.to_numeric(shown[move_col], errors="coerce")
+            if movement == "Rising":
+                shown = shown.loc[moves.gt(0)]
+            elif movement == "Falling":
+                shown = shown.loc[moves.lt(0)]
+    st.caption(f"{len(shown)} of {len(view)} stocks shown")
+    if shown.empty:
+        st.info("No stocks match your selection.")
+        return
+    page_size = 12
+    pages = max(1, (len(shown) + page_size - 1) // page_size)
+    page = 1
+    if pages > 1:
+        page_key = f"{key}_customer_page"
+        if st.session_state.get(page_key, 1) not in range(1, pages + 1):
+            st.session_state[page_key] = 1
+        page = st.selectbox("Page", list(range(1, pages + 1)), format_func=lambda n:f"{n} of {pages}", key=page_key)
+    cards = shown.iloc[(page-1)*page_size:page*page_size]
+    st.markdown(cards_html(cards, dark=st.session_state.get("imt_dark", False)), unsafe_allow_html=True)
+    if download_name:
+        st.download_button("Download filtered stocks (CSV)", shown.to_csv(index=False).encode("utf-8"),
+            file_name=download_name, mime="text/csv", key=f"{key}_customer_csv")
 
 
 def _render_subscriber_research_table(df, key, module_key):
@@ -3471,19 +3498,11 @@ def _render_subscriber_research_table(df, key, module_key):
         st.warning("Research access could not be verified.")
         return
     view = _subscriber_research_projection(_scanner_display_df(df))
-    if "Tier" in view.columns:
-        st.caption("Original model tiers and ranking. Scores are not probabilities or guaranteed returns.")
-        counts = st.columns(4)
-        for col, tier in zip(counts, (3, 2, 1, 0)):
-            col.metric(f"Tier {tier}", int(pd.to_numeric(view["Tier"], errors="coerce").eq(tier).sum()))
-        chosen = st.multiselect("Tier filter", [0, 1, 2, 3], default=[0, 1, 2, 3], key=f"{key}_subscriber_tiers")
-        view = view.loc[pd.to_numeric(view["Tier"], errors="coerce").isin(chosen)]
-    else:
-        st.caption("This original module uses its own trend/precision ranking, not Tier 0–3. No synthetic tiers are assigned.")
-    st.dataframe(view, width="stretch", hide_index=True)
-    st.caption("Model-generated ranked research. No entry orders, position sizing, stop-loss or target instructions are displayed.")
-    st.download_button("Download displayed pattern results CSV", view.to_csv(index=False).encode("utf-8"),
-        file_name=f"{key}_pattern_results.csv", mime="text/csv", key=f"{key}_subscriber_csv")
+    st.caption("Priority order · #1 is the first stock in the latest shortlist. Filters preserve this order.")
+    if key == "fno_setups":
+        st.caption("F&O underlying stocks · option premium, strike, expiry and contract liquidity are not verified by this list.")
+    _render_customer_cards(view, key, download_name=f"{key}_stock_list.csv")
+    st.caption("Market observations only. Data may be delayed. Not a buy/sell recommendation; market investments involve risk.")
 
 
 def _render_research_price_tools(key, universe, module_key):
@@ -3538,13 +3557,17 @@ def _load_historical_tier_rows(symbols, timeframe, cutoff_text):
 def render_historical_tier_lab(key, universe, module_key):
     if not _paid_analytics_access(module_key):
         return
-    with st.expander("Historical Tier Pattern Lab (Tier 0–3)", expanded=False):
-        st.caption("Review your selected securities on a past date using the original candle-pattern detector. Tier numbers describe the model's historical categories, not a recommendation or probability. Sector context depends on selected peers; this is not a replay of the full live ranking. A 30-day separation is a product precaution, not a SEBI exemption.")
+    admin = _verified_private_admin()
+    with st.expander("Historical Tier Pattern Lab (Tier 0–3)" if admin else "Historical Pattern Review", expanded=False):
+        if admin:
+            st.caption("Review your selected securities on a past date using the original candle-pattern detector. Tier numbers describe the model's historical categories, not a recommendation or probability. Sector context depends on selected peers; this is not a replay of the full live ranking. A 30-day separation is a product precaution, not a SEBI exemption.")
+        else:
+            st.caption("Review historical market observations for stocks you select, at least 30 days in the past.")
         last_day = (pd.Timestamp.now(tz=IST) - pd.Timedelta(days=30)).date()
         chosen = st.multiselect("Choose historical securities (up to 10)", sorted(set(universe)), default=[], max_selections=10, key=f"{key}_lab_symbols")
         tf = st.selectbox("Historical timeframe", ["1d", "1w", "1mo"], key=f"{key}_lab_tf")
         date = st.date_input("Historical reference date", value=last_day, max_value=last_day, key=f"{key}_lab_date")
-        tiers = st.multiselect("Display historical pattern categories", [0, 1, 2, 3], default=[0, 1, 2, 3], key=f"{key}_lab_tiers")
+        tiers = st.multiselect("Display historical pattern categories", [0, 1, 2, 3], default=[0, 1, 2, 3], key=f"{key}_lab_tiers") if admin else [0, 1, 2, 3]
         if not chosen or date is None or date > last_day:
             st.info("Select securities and a date at least 30 days in the past.")
             return
@@ -3560,9 +3583,14 @@ def render_historical_tier_lab(key, universe, module_key):
             cutoff = pd.Timestamp(date, tz=IST) + pd.Timedelta(hours=23, minutes=59)
             with st.spinner("Calculating historical pattern classifications…"):
                 table = _load_historical_tier_rows(selection[0], tf, str(cutoff))
-            shown = table[table["Tier"].isna() | table["Tier"].isin(tiers)].copy()
-            st.dataframe(shown, hide_index=True, width="stretch")
-            st.caption("Alphabetical observations. Missing data and no detected pattern are not Tier 0. No targets, stop-loss, buy/sell or live rankings are displayed.")
+            shown = table[table["Tier"].isna() | table["Tier"].isin(tiers)].copy() if admin else table
+            if admin:
+                st.dataframe(shown, hide_index=True, width="stretch")
+                st.caption("Alphabetical observations. Missing data and no detected pattern are not Tier 0. No targets, stop-loss, buy/sell or live rankings are displayed.")
+            else:
+                from customer_view import project_historical
+                st.dataframe(project_historical(shown), hide_index=True, width="stretch")
+                st.caption("Historical observations only; not trade instructions.")
         except Exception:
             logging.getLogger("imt.analytics").exception("Historical tier analysis failed")
             st.warning("Historical candle data is unavailable for this selection.")
@@ -3857,14 +3885,22 @@ def _private_render_paid_fno_and_index_tab() -> None:
     from market_data_service import get_service, fno_jobs
     service = get_service()
     refresh = st.button("Refresh available market data", key="refresh_market_fno_index") if service is None and os.environ.get("IMT_AUTOSCAN", "1") == "0" else False
-    c1,c2,c3=st.columns([1.5,1.2,1.2])
-    with c1:
-        fno_count=st.slider("F&O stocks to include",10,len(DEFAULT_FNO_TICKERS),len(DEFAULT_FNO_TICKERS),10,key="paid_fno_count")
-    with c2:
-        tf_choice=st.selectbox("Scan timeframe",PAID_FNO_TIMEFRAMES,index=6,key="paid_fno_tf")
-    with c3:
-        lookback=st.selectbox("Momentum lookback (bars)",list(range(1,21)),index=9,key="paid_fno_lb")
-    scan_mode=st.radio("F&O setup type",["Intraday","Positional"],horizontal=True,key="paid_fno_mode")
+    admin = _verified_private_admin()
+    if admin:
+        c1,c2,c3=st.columns([1.5,1.2,1.2])
+        with c1:
+            fno_count=st.slider("F&O stocks to include",10,len(DEFAULT_FNO_TICKERS),len(DEFAULT_FNO_TICKERS),10,key="paid_fno_count")
+        with c2:
+            tf_choice=st.selectbox("Scan timeframe",PAID_FNO_TIMEFRAMES,index=6,key="paid_fno_tf")
+        with c3:
+            lookback=st.selectbox("Momentum lookback (bars)",list(range(1,21)),index=9,key="paid_fno_lb")
+        scan_mode=st.radio("F&O setup type",["Intraday","Positional"],horizontal=True,key="paid_fno_mode")
+    else:
+        scan_mode = st.radio("Market view", ["Intraday", "Positional"], horizontal=True, key="customer_fno_mode")
+        timeframes = ["5m", "10m", "15m", "30m"] if scan_mode == "Intraday" else ["30m", "1h", "4h", "1d", "1w", "1mo"]
+        tf_choice = st.selectbox("Timeframe", timeframes, index=0 if scan_mode == "Intraday" else 3, key=f"customer_fno_tf_{scan_mode}")
+        fno_count = len(DEFAULT_FNO_TICKERS)
+        lookback = 10
     if _verified_private_admin() and scan_mode == "Intraday" and tf_choice == "5m":
         _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]))
     if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
@@ -3915,9 +3951,9 @@ def _private_render_paid_fno_and_index_tab() -> None:
                     fno_df=_scan_custom_universe(tuple(DEFAULT_FNO_TICKERS[:fno_count]),interval=tf_choice,period=PAID_FNO_PERIODS[tf_choice],lookback_days=lookback,source_tag=f"paid_fno_{scan_mode.lower()}",momentum_lookback_bars=lookback)
                 st.session_state.update(paid_fno_idx_df=idx_snapshot,paid_fno_index_setups_df=idx_setups,paid_fno_stocks_df=fno_df,paid_fno_scan_tf=tf_choice,paid_fno_scan_mode=scan_mode)
             except Exception as exc:
-                st.error(f"F&O scanner could not complete: {exc}")
+                st.error(f"F&O scanner could not complete: {exc}" if admin else "Could not refresh market data. Please try again shortly.")
     else:
-        st.error("Automatic scanner is not running. Check Render startup logs (AUTO SCAN). No synchronous scan was started.")
+        st.error("Automatic scanner is not running. Check Render startup logs (AUTO SCAN). No synchronous scan was started." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
     idx_df=st.session_state.get("paid_fno_idx_df")
     idx_setups_df=st.session_state.get("paid_fno_index_setups_df")
@@ -3949,33 +3985,36 @@ def _private_render_paid_fno_and_index_tab() -> None:
             "^CNXAUTO": "NIFTY AUTO",
             "^CNXMETAL": "NIFTY METAL",
         }
-        st.caption(f"Daily indicators · Candle movement and times: {active_tf}")
+        st.caption(f"Daily indicators · Candle movement and times: {active_tf}" if admin else f"Daily close · Selected candle movement: {active_tf}")
         index_display = _index_snapshot_display(idx_df, idx_setups_df, active_tf)
         index_display["Ticker"] = index_display["Ticker"].replace(index_names)
         index_display = index_display.rename(columns={"Ticker": "Index Name"})
         if _verified_private_admin():
             st.dataframe(_direction_style(index_display, snapshot_movement=True), width="stretch", hide_index=True)
         elif _verified_live_research("fno_index"):
-            st.dataframe(_subscriber_research_projection(index_display, snapshot=True), width="stretch", hide_index=True)
+            _render_customer_cards(_subscriber_research_projection(index_display, snapshot=True), "index_snapshot", search=False)
     else:
         st.warning("No index snapshot data returned right now.")
-    st.markdown(f"#### NSE Index Pattern Results · {active_tf}")
+    st.markdown(f"#### NSE Index Pattern Results · {active_tf}" if admin else f"#### Index Watchlist · {active_tf}")
     if idx_setups_df is not None and not idx_setups_df.empty:
-        st.markdown(f"**All ranked index candidates ({len(idx_setups_df)})**")
+        st.markdown(f"**All ranked index candidates ({len(idx_setups_df)})**" if admin else f"**{len(idx_setups_df)} indices**")
         _render_scan_table(idx_setups_df, "idx_setups", "fno_index")
     elif idx_setups_df is None:
         st.info("Index setups are being prepared.")
     else:
-        st.info("No matching index patterns in the available results.")
-    st.markdown(f"#### {st.session_state.get('paid_fno_scan_mode',scan_mode)} F&O Stock Pattern Results · {active_tf}")
-    with st.expander("About precision ranking"):
-        st.caption("Ranking uses technical, sector-relative, scanned-universe sector breadth, news and available option-chain evidence. Breadth covers the scanned universe only. Missing data is marked unavailable; the score is not a profit probability.")
+        st.info("No matching index patterns in the available results." if admin else "No matching indices in the available results.")
+    mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
+    st.markdown(f"#### {mode_label} F&O Stock Pattern Results · {active_tf}" if admin else f"#### {mode_label} Stock Shortlist · {active_tf}")
+    if admin:
+        with st.expander("About precision ranking"):
+            st.caption("Ranking uses technical, sector-relative, scanned-universe sector breadth, news and available option-chain evidence. Breadth covers the scanned universe only. Missing data is marked unavailable; the score is not a profit probability.")
     if fno_df is not None and not fno_df.empty:
-        st.markdown(f"**All ranked F&O candidates ({len(fno_df)})**")
+        if admin:
+            st.markdown(f"**All ranked F&O candidates ({len(fno_df)})**")
         _render_scan_table(fno_df, "fno_setups", "fno_index")
         if _verified_private_admin():
             live_feed.render_live_price_table(fno_df["Ticker"].tolist(), key="fno_live")
-        pick=st.selectbox("Stock Chart Analysis (all ranked candidates)",fno_df["Ticker"].tolist(),key="paid_fno_chart_pick")
+        pick=st.selectbox("Stock Chart Analysis (all ranked candidates)" if admin else "Choose stock to view chart",fno_df["Ticker"].tolist(),format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"),key="paid_fno_chart_pick")
         row=fno_df[fno_df["Ticker"]==pick].iloc[0]
         chart_tf = active_tf if active_tf in PAID_FNO_TIMEFRAMES else "1d"
         chart_period = PAID_FNO_PERIODS.get(chart_tf, "1y")
@@ -3991,7 +4030,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
     elif fno_df is None:
         st.info("Preparing F&O results automatically. Verified data will appear here when available.")
     else:
-        st.info("No matching F&O patterns in the available results.")
+        st.info("No matching F&O patterns in the available results." if admin else "No matching stocks in the available results.")
 
 
 def _private_render_paid_swing_trading_tab() -> None:
@@ -4016,17 +4055,21 @@ def _private_render_paid_swing_trading_tab() -> None:
     from market_data_service import get_service, swing_job
     service = get_service()
 
-    c1, c2, c3 = st.columns([1.5, 1.5, 1.5])
-    with c1:
-        swing_lb = st.selectbox("Swing window (days)", list(range(1, 21)), index=19, key="swing_lb_days")
-    with c2:
-        min_ret = st.number_input("Min window return (%)", min_value=-20.0, max_value=50.0, value=2.0, step=1.0, key="swing_min_ret")
-    with c3:
-        require_50dma = st.checkbox("Require price above 50-DMA", value=True, key="swing_req_50dma")
+    admin = _verified_private_admin()
+    if admin:
+        c1, c2, c3 = st.columns([1.5, 1.5, 1.5])
+        with c1:
+            swing_lb = st.selectbox("Swing window (days)", list(range(1, 21)), index=19, key="swing_lb_days")
+        with c2:
+            min_ret = st.number_input("Min window return (%)", min_value=-20.0, max_value=50.0, value=2.0, step=1.0, key="swing_min_ret")
+        with c3:
+            require_50dma = st.checkbox("Require price above 50-DMA", value=True, key="swing_req_50dma")
+    else:
+        swing_lb, min_ret, require_50dma = 20, 2.0, True
 
     if service is None:
         st.session_state["paid_swing_df"] = None
-        st.error("Automatic scanner is not running. Check Render startup logs.")
+        st.error("Automatic scanner is not running. Check Render startup logs." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
     job = swing_job(sys.modules[__name__], swing_lb, min_ret, require_50dma)
     changed = st.session_state.get("imt_swing_auto_selection") != job.key
@@ -4036,12 +4079,12 @@ def _private_render_paid_swing_trading_tab() -> None:
     if df is None:
         return
     if df.empty:
-        st.warning("No matching swing setups. Adjust the filters to explore more stocks.")
+        st.warning("No matching swing setups. Adjust the filters to explore more stocks." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"**All ranked Swing candidates ({len(df)})**")
+    st.markdown(f"**All ranked Swing candidates ({len(df)})**" if admin else "#### Price Trend Stock Shortlist")
     _render_scan_table(df, "swing_setups", "swing")
-    pick = st.selectbox("Stock Chart Analysis (swing stocks)", df["Ticker"].tolist(), key="swing_chart_pick")
+    pick = st.selectbox("Stock Chart Analysis (swing stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="swing_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="swing_backtest_btn"):
         try:
             hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
@@ -4082,15 +4125,19 @@ def _private_render_paid_investment_tab() -> None:
     from market_data_service import get_service, investment_job
     service = get_service()
 
-    c1, c2 = st.columns([1.5, 1.5])
-    with c1:
-        inv_lb = st.selectbox("Medium/long lookback (days)", list(range(1, 31)), index=29, key="inv_lb_days")
-    with c2:
-        require_200dma = st.checkbox("Require price above 200-DMA", value=True, key="inv_req_200dma")
+    admin = _verified_private_admin()
+    if admin:
+        c1, c2 = st.columns([1.5, 1.5])
+        with c1:
+            inv_lb = st.selectbox("Medium/long lookback (days)", list(range(1, 31)), index=29, key="inv_lb_days")
+        with c2:
+            require_200dma = st.checkbox("Require price above 200-DMA", value=True, key="inv_req_200dma")
+    else:
+        inv_lb, require_200dma = 30, True
 
     if service is None:
         st.session_state["paid_inv_df"] = None
-        st.error("Automatic scanner is not running. Check Render startup logs.")
+        st.error("Automatic scanner is not running. Check Render startup logs." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
     job = investment_job(sys.modules[__name__], inv_lb, require_200dma)
     changed = st.session_state.get("imt_investment_auto_selection") != job.key
@@ -4100,12 +4147,12 @@ def _private_render_paid_investment_tab() -> None:
     if df is None:
         return
     if df.empty:
-        st.warning("No investment stocks matched the 200-DMA filter right now.")
+        st.warning("No investment stocks matched the 200-DMA filter right now." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"**All ranked Investment candidates ({len(df)})**")
+    st.markdown(f"**All ranked Investment candidates ({len(df)})**" if admin else "#### Long-Term Stock Shortlist")
     _render_scan_table(df, "invest_setups", "investment")
-    pick = st.selectbox("Stock Chart Analysis (investment stocks)", df["Ticker"].tolist(), key="inv_chart_pick")
+    pick = st.selectbox("Stock Chart Analysis (investment stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="inv_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):
         try:
             hist = yf.Ticker(str(pick)).history(period="5y", interval="1d", auto_adjust=True)
