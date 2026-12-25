@@ -23,6 +23,10 @@ def positive(x):
 class Book:
     spread: float
     imbalance: float | None = None
+    bid: float | None = None
+    ask: float | None = None
+    bid_qty: float | None = None
+    ask_qty: float | None = None
 
 
 def parse_book(message, divisor=100.0):
@@ -61,7 +65,7 @@ def parse_book(message, divisor=100.0):
             # Equal depth on each side; compare nearest three levels, no size claim.
             bq = sum(q for _, q in bids[:3]); aq = sum(q for _, q in asks[:3])
             imb = (bq-aq)/(bq+aq) if isfinite(bq+aq) else None
-        return Book(spread, imb)
+        return Book(spread, imb, b, a, None if legacy else bids[0][1], None if legacy else asks[0][1])
     except (TypeError, ValueError, AttributeError, IndexError, OverflowError, ZeroDivisionError):
         return None
 

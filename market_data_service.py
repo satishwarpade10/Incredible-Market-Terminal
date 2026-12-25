@@ -417,6 +417,19 @@ def start_service(fin):
             MONITOR.start(fin.DEFAULT_FNO_TICKERS, live_feed, fin.SECTOR_BY_SYMBOL)
         except Exception:
             LOG.exception('First candle monitor unavailable; existing candle scheduler continues')
+        try:
+            from option_momentum import PILOT, build_catalog
+            import angel_data
+            import requests
+            def load_option_catalog(allowed,day):
+                # Separate bounded stream; once per day on success, back-off on failure.
+                # Public instrument list only, no paid history/quotes or login.
+                with requests.get(angel_data.SCRIP_MASTER_URL,timeout=(5,25),stream=True) as response:
+                    response.raise_for_status()
+                    return build_catalog(angel_data._iter_master_items(response.iter_content(chunk_size=65536)),allowed,day)
+            PILOT.start(live_feed,MONITOR,load_option_catalog)
+        except Exception:
+            LOG.exception('Private option research unavailable; cash scanner continues')
         from historical_service import start_history_service
         _SERVICE.history_service = start_history_service(fin, _SERVICE.store)
     return _SERVICE

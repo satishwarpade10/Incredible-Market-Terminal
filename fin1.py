@@ -3660,6 +3660,15 @@ def _render_first_candle_momentum(tickers, module_key=None) -> None:
                     st.markdown(momentum_cards_html(ended,dark=dark),unsafe_allow_html=True)
             st.caption("Underlying cash moves only. Option strike, expiry, premium and contract liquidity are not verified here. Sampled live trades may be delayed; no trade instruction or guaranteed move.")
         if admin:
+            with st.expander("Option premium research · private",expanded=False):
+                from option_momentum import PILOT
+                option_status,option_rows=PILOT.snapshot(now,connected)
+                st.caption(option_status)
+                st.caption("Real observed NFO quotes where available. Experimental ATM/near-ITM contract checks; not a recommendation, actual entry, option P&L or FII/DII identity. Limited subscription coverage.")
+                if option_rows:
+                    st.dataframe(pd.DataFrame(option_rows),width="stretch",hide_index=True)
+                else:
+                    st.info("No verified live option observations in the pilot.")
             with st.expander("Internal momentum research",expanded=False):
                 st.caption("Solid completed 1m, developing 5m and liquidity checks. Sampled trades/volume, not official OHLCV. No simulated option fills.")
                 if rows:

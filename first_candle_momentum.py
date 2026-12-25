@@ -281,6 +281,29 @@ class Monitor:
         with self.lock:
             return [dict(r) for r in self.windows.history if r["Ticker"] in wanted]
 
+    def option_inputs(self, now):
+        """Private observed cash context, copied under monitor lock, never future bars."""
+        with self.lock:
+            if not _market(now) or self.asof is None or not 0<=now-self.asof<=12:return [],[]
+            seeds=[]
+            for ticker,s in self.states.items():
+                if ticker not in self.allowed or not s.bars or s.last_ts is None or not 0<=now-s.last_ts<=STALE_SECS:continue
+                closed=[b for b in s.bars if b.start+60<=now and b.covered and b.n>=3 and b.last>=b.start+45]
+                if closed and now-closed[-1].start<120:
+                    b=closed[-1];activity=b.turnover
+                else:
+                    activity=0
+                seeds.append((ticker,s.bars[-1].c,activity))
+            seeds.sort(key=lambda x:(-x[2],x[0]))
+            events=[]
+            for m in self.windows.moves.values():
+                s=self.states.get(m.ticker)
+                price=s.bars[-1].c if s and s.bars and s.last_ts is not None and 0<=now-s.last_ts<=STALE_SECS else m.observed
+                events.append(dict(ticker=m.ticker,price=price,side=m.side,detected=m.detected,
+                    fresh_until=m.candle_start+FRESH_SECS,stage=m.stage,priority=m.priority))
+            events.sort(key=lambda x:(-x["priority"],x["ticker"]))
+            return [(t,p) for t,p,_ in seeds],events
+
     def start(self,tickers,feed,sectors=None):
         self.configure(tickers,sectors)
         with self.lock:
