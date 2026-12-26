@@ -1,6 +1,7 @@
 """Strict underlying + NFO premium candle research.
 
-A completed underlying candle must pass independent directional technical gates.
+A completed underlying candle must pass solid-body, activity and directional
+price-action gates plus corroborating independent technical evidence.
 Only then query one verified listed reference option: nearest 5% OTM on days
 1–15, nearest 2% OTM on days 16–end, relative to the *previous trading
 session's* completed daily close. Never substitute cash OHLC for NFO OHLCV.
@@ -82,14 +83,19 @@ def _slot_history(d,tf):
                     (past.index.normalize()<t.normalize())].tail(20)
 
 def cash_observation(frame,tf,target,sector=None):
-    """Return close/anchor even if cash technicals fail; only strong rows qualify.
-    Indicators are research thresholds, not assertions of fund order flow.
+    """Strong cash candidates only; premium confirmation remains mandatory.
+
+    A solid, directional candle and relative activity are hard prerequisites.
+    Use corroborating evidence rather than requiring every lagging indicator to
+    align before a first impulse. An absent sector is not positive evidence.
+    Thresholds are experimental, not evidence of institutional identities.
+    Reasons are server-only diagnostics.
     """
     d=_valid(frame,tf,target)
     if not _exact(d,tf,target):return None
     o,h,l,c,v=map(float,d.iloc[-1]);span=h-l
     out={"Close":c,"PreviousClose":None,"PreviousSession":None,"CashOK":False,
-         "Direction":None,"CashScore":None,"TechnicalData":False}
+         "Direction":None,"CashScore":None,"TechnicalData":False,"CashReason":"history"}
     if tf=="1d":
         prior=nse.previous_close(target.date())
         if len(d)>1 and nse.candle_ends(d.index[-2:-1],"1d",MINUTES)[0]==prior:
@@ -97,62 +103,82 @@ def cash_observation(frame,tf,target,sector=None):
     if len(d)<(34 if tf=="4h" else 50):return out
     slot=_slot_history(d,tf)
     if len(slot)<(20 if tf=="1d" else 5):return out
-    try:
-        if int(sector["peers"])<3 or not all(np.isfinite(float(sector[k])) for k in ("stock_bar","sec_bar","br_bar")):return out
-    except (KeyError,TypeError,ValueError):return out
     out["TechnicalData"]=True
-    if span<=0 or c==o:return out
+    def reject(reason):
+        out["CashReason"]=reason
+        return out
+    if span<=0 or c==o:return reject("body")
     side=1 if c>o else -1
     body=abs(c-o)/span;edge=(c-l)/span if side==1 else (h-c)/span
-    if body<.65 or edge<.78:return out
+    if body<.65 or edge<.78:return reject("body")
     cl=d.Close;high=d.High;low=d.Low;previous=cl.shift()
     smooth=lambda x,n:x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
     atr=smooth(pd.concat([high-low,(high-previous).abs(),(low-previous).abs()],axis=1).max(axis=1),14)
     base=float(atr.iloc[-2])
-    if not np.isfinite(base) or base<=0 or not 1.05<=span/base<=3.5:return out
+    if not np.isfinite(base) or base<=0 or not .90<=span/base<=3.5:return reject("range")
+    rvol=v/float(slot.Volume.median())
+    tv=((h+l+c)/3)*v
+    bv=float((((slot.High+slot.Low+slot.Close)/3)*slot.Volume).median())
+    relative_value=tv/bv if bv>0 else 0
+    # Representative notional, not exchange turnover. Below-normal activity
+    # and low cash liquidity never qualify, even if other indicators agree.
+    if rvol<1.15 or relative_value<1.15 or tv<(1e7 if tf=="1d" else 1e6*MINUTES[tf]):
+        return reject("activity")
+    previous_level=float(high.iloc[-2] if side==1 else low.iloc[-2])
+    if side*(c-previous_level)<=0:return reject("price_action")
+    past=d.iloc[:-1]
+    level=float(past.High.tail(3).max() if side==1 else past.Low.tail(3).min())
+    breakout=side*(c-level)>0
+    if tf!="1d":
+        start,_=nse.session(target.date())
+        today=d.loc[d.index.normalize()==start.normalize()]
+        if today.empty or not today.index.equals(pd.date_range(start,today.index[-1],freq=f"{MINUTES[tf]}min")):
+            out["TechnicalData"]=False
+            return reject("session_history")
+        vw=float((((today.High+today.Low+today.Close)/3)*today.Volume).sum()/today.Volume.sum())
+        if side*(c-vw)<=0:return reject("vwap")
     gain=cl.diff().clip(lower=0);loss=(-cl.diff()).clip(lower=0)
     av_up=smooth(gain,14);av_dn=smooth(loss,14)
-    rsi=100-100/(1+av_up/av_dn)
-    rs=float(rsi.iloc[-1])
-    if not (52<=rs<=78 if side==1 else 22<=rs<=48):return out
+    rs=float((100-100/(1+av_up/av_dn)).iloc[-1])
+    # Preserve anti-chase protection at the extremes. RSI can accelerate from
+    # neutral; a lagged trend need not already be mature.
+    if not np.isfinite(rs) or not 22<=rs<=78:return reject("rsi_extreme")
+    rsi_ok=52<=rs<=78 if side==1 else 22<=rs<=48
     fast=cl.ewm(span=20,adjust=False).mean()
     slow=cl.ewm(span=34 if tf=="4h" else 50,adjust=False).mean()
-    if not (side*(c-fast.iloc[-1])>0 and side*(fast.iloc[-1]-slow.iloc[-1])>0 and
-            side*(fast.iloc[-1]-fast.iloc[-3])>0):return out
+    ema_ok=side*(c-fast.iloc[-1])>0 and side*(fast.iloc[-1]-fast.iloc[-3])>0
+    trend_ok=ema_ok and side*(fast.iloc[-1]-slow.iloc[-1])>0
     macd=cl.ewm(span=12,adjust=False).mean()-cl.ewm(span=26,adjust=False).mean()
     hist=macd-macd.ewm(span=9,adjust=False).mean()
-    if not (side*hist.iloc[-1]>0 and side*(hist.iloc[-1]-hist.iloc[-2])>=0):return out
+    macd_ok=side*hist.iloc[-1]>0 and side*(hist.iloc[-1]-hist.iloc[-2])>=0
     up=high.diff();down=-low.diff()
     plus=100*smooth(up.where((up>down)&(up>0),0),14)/atr
     minus=100*smooth(down.where((down>up)&(down>0),0),14)/atr
     adx=smooth(100*(plus-minus).abs()/(plus+minus).replace(0,np.nan),14)
     ax=float(adx.iloc[-1])
-    if not np.isfinite(ax) or ax<18 or side*(plus.iloc[-1]-minus.iloc[-1])<=0:return out
-    past=d.iloc[:-1];level=float(past.High.tail(3).max() if side==1 else past.Low.tail(3).min())
-    if side*(c-level)<=0:return out
-    hist_slot=_slot_history(d,tf)
-    if len(hist_slot)<(20 if tf=="1d" else 5):return out
-    rvol=v/float(hist_slot.Volume.median())
-    tv=((h+l+c)/3)*v
-    bv=float((((hist_slot.High+hist_slot.Low+hist_slot.Close)/3)*hist_slot.Volume).median())
-    relative_value=tv/bv if bv>0 else 0
-    # Representative notional (not exchange turnover), same-slot volume.
-    if rvol<1.15 or relative_value<1.15 or tv< (1e7 if tf=="1d" else 1e6*MINUTES[tf]):return out
-    if tf!="1d":
-        start,close=nse.session(target.date())
-        today=d.loc[d.index.normalize()==start.normalize()]
-        if not today.index.equals(pd.date_range(start,today.index[-1],freq=f"{MINUTES[tf]}min")):return out
-        vw=float((((today.High+today.Low+today.Close)/3)*today.Volume).sum()/today.Volume.sum())
-        if side*(c-vw)<=0:return out
-    # No invented sector strength. Require at least three other verified peers.
+    dmi_ok=np.isfinite(ax) and ax>=18 and side*(plus.iloc[-1]-minus.iloc[-1])>0
+    if not (rsi_ok or macd_ok):return reject("directional_momentum")
+    rel=aligned=0.;sector_known=False
     try:
-        rel=side*(float(sector["stock_bar"])-float(sector["sec_bar"]))
-        br=float(sector["br_bar"]); aligned=br if side==1 else 1-br
-        if int(sector["peers"])<3 or not np.isfinite(rel) or not np.isfinite(aligned) or rel<=0 or aligned<.5:return out
-    except (KeyError,TypeError,ValueError):return out
+        sbar,peerbar,br=(float(sector[k]) for k in ("stock_bar","sec_bar","br_bar"))
+        sector_known=int(sector["peers"])>=3 and all(np.isfinite(x) for x in (sbar,peerbar,br)) and 0<=br<=1
+        if sector_known:
+            rel=side*(sbar-peerbar);aligned=br if side==1 else 1-br
+    except (KeyError,TypeError,ValueError,OverflowError):pass
+    sector_ok=sector_known and rel>0 and aligned>=.5
+    # Strong individual leaders can emerge before sector alignment. Require
+    # three of four confirmations when peers support; otherwise all four.
+    # A smaller one-bar break needs all four and a supportive sector.
+    votes=sum(map(bool,(rsi_ok,ema_ok,macd_ok,dmi_ok)))
+    if sector_known and rel<=0:return reject("relative_strength")
+    if breakout:
+        if votes<(3 if sector_ok else 4):return reject("confirmation")
+    elif votes<4 or not sector_ok:
+        return reject("confirmation")
     clip=lambda x:float(np.clip(x,0,1))
-    score=25*body+15*edge+15*clip(rvol/2)+15*clip(span/base/2)+10*clip(ax/40)+10*clip(rel/.5)+10*aligned
-    out.update(CashOK=True,Direction="LONG" if side==1 else "SHORT",CashScore=round(score,2))
+    score=(22*body+13*edge+15*clip(rvol/2)+10*clip(span/base/2)+8*clip(ax/40 if np.isfinite(ax) else 0)
+          +14*votes/4+5*bool(trend_ok)+5*bool(breakout)+5*clip(rel/.5)+3*aligned)
+    out.update(CashOK=True,Direction="LONG" if side==1 else "SHORT",CashScore=round(score,2),CashReason="qualified")
     return out
 
 def observation(frame,contract,anchor,tf,target):
@@ -201,7 +227,11 @@ def prior_close(daily,ticker,target):
 
 def _timely(tf,target,now):
     if tf=="1d":return now>=target+nse.PUBLICATION_DELAY
-    if not nse.is_market_open(now):return False
+    # Outside market hours the latest completed session is review-only.
+    # Do not carry it forward once the next trading session opens.
+    if not nse.is_market_open(now):
+        window=nse.session(target.date())
+        return bool(window and target==window[1] and now>=target+nse.PUBLICATION_DELAY)
     window=nse.session(target.date())
     needed=pd.Timedelta(minutes=20 if tf in ("5m","10m") else (30 if tf in ("15m","30m") else 60))
     return bool(window and target.date()==now.date() and 0<=(now-target).total_seconds()<=MAX_AGE and now+needed<=window[1])
@@ -231,21 +261,24 @@ class PremiumCandleWorker:
         with self.lock:
             requests=sorted((k for k,v in self.want.items() if time.monotonic()-v<1200),key=lambda k:-self.want[k])
         daily=read_cash("1d")
-        # Current 5m first; requests then daily. Outside market only daily.
-        for tf in dict.fromkeys(["5m",*requests,"1d"]):
+        # Live first-candle priority; closed market: daily first, then requested review.
+        order=["5m",*requests,"1d"] if nse.is_market_open(now) else ["1d",*requests]
+        for tf in dict.fromkeys(order):
             target=nse.expected_end(tf,now,MINUTES)
             if target is None or not _timely(tf,target,now):continue
             cash=daily if tf=="1d" else read_cash(tf)
             if cash is None or str(cash.attrs.get("imt_scheduler_boundary"))!=str(target):continue
-            candidates=[];anchor_missing=0
+            candidates=[];anchor_missing=0;chase_rejected=0;direction_rejected=0
             for _,r in cash.iterrows():
                 if r.get("CashOK") is not True and r.get("CashOK")!=True:continue
                 anchor=prior_close(daily,r.Symbol,target)
                 if anchor is None:
                     anchor_missing+=1;continue
-                if abs(float(r.Close)/anchor-1)>.07:continue
+                if abs(float(r.Close)/anchor-1)>.07:
+                    chase_rejected+=1;continue
                 # Require net stock movement in the same direction as its cash candle.
-                if (1 if r.Direction=="LONG" else -1)*(float(r.Close)-anchor)<=0:continue
+                if (1 if r.Direction=="LONG" else -1)*(float(r.Close)-anchor)<=0:
+                    direction_rejected+=1;continue
                 candidates.append((r.Symbol,r.Direction,float(r.CashScore),anchor))
             candidates.sort(key=lambda x:(-x[2],x[0]))
             with self.lock:
@@ -264,6 +297,8 @@ class PremiumCandleWorker:
                 old["rows"]={k:v for k,v in old["rows"].items() if k in old["qualified"]}
                 old["coverage"]=int(len(cash))
                 old["technical_covered"]=int(cash.TechnicalData.eq(True).sum()) if "TechnicalData" in cash else 0
+                old["reasons"]=dict(cash.attrs.get("imt_cash_reasons",{}))
+                old["reasons"].update(anchor_missing=anchor_missing,chase_rejected=chase_rejected,direction_rejected=direction_rejected)
                 old["pending"]=len(old["qualified"]-set(old["checked"]))
             if not candidates:continue
             catalog=self._catalog(pilot,loader,allowed,target.date(),now)
@@ -308,7 +343,7 @@ class PremiumCandleWorker:
             values=[dict(r) for k,r in v["rows"].items() if k in allowed]
             status={"cash_covered":v["coverage"],"technical_covered":v["technical_covered"],"cash_candidates":len(v["qualified"]),
                     "checked":len(v["qualified"]&set(v["checked"])),"unavailable":sum(1 for k,s in v["checked"].items() if k in v["qualified"] and s=="unavailable"),
-                    "pending":len(v["qualified"]-set(v["checked"])),"anchor_missing":v["anchor_missing"]}
+                    "pending":len(v["qualified"]-set(v["checked"])),"anchor_missing":v["anchor_missing"],"cash_reasons":dict(v.get("reasons",{}))}
         return target,rank_view(values),status
     def start(self,pilot,loader,allowed,read_cash,fetch,scan_lock):
         if self.thread and self.thread.is_alive():return

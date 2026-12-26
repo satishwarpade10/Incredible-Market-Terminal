@@ -3485,8 +3485,12 @@ def run_scheduled_strict_premium_cash(tickers,timeframe,cutoff):
             missing.append(ticker)
         else:
             rows.append(dict(Symbol=ticker,Session=str(target.date()),**row))
-    result=pd.DataFrame(rows,columns=["Symbol","Session","Close","PreviousClose","PreviousSession","CashOK","Direction","CashScore","TechnicalData"])
-    result.attrs.update(imt_universe_size=len(symbols),imt_missing_or_stale=missing,imt_full_fresh_universe=not missing)
+            if not row.get("TechnicalData"):missing.append(ticker)
+    result=pd.DataFrame(rows,columns=["Symbol","Session","Close","PreviousClose","PreviousSession","CashOK","Direction","CashScore","TechnicalData","CashReason"])
+    reasons={str(k):int(v) for k,v in result.CashReason.value_counts().items()}
+    reasons["no_exact_bar"]=len(symbols)-len(result)
+    result.attrs.update(imt_universe_size=len(symbols),imt_missing_or_stale=missing,imt_full_fresh_universe=not missing,imt_cash_reasons=reasons)
+    logging.getLogger("imt.market_data").warning("Strict premium cash %s %s: %s",timeframe,target,reasons)
     return result
 
 
@@ -4304,11 +4308,18 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
             return
         PREMIUM_CANDLES.request(timeframe)
         target, frame, status = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
-        st.caption(f"Completed candle: {_scan_candle_label(target)} · verified cash and premium observations only.")
+        import nse_calendar as nse
+        review=timeframe!="1d" and not nse.is_market_open(pd.Timestamp.now(tz=IST))
+        st.caption(f"Completed candle: {_scan_candle_label(target)}" + (" · Closed-session review, not a live signal." if review else ""))
         if status is None:
             st.info("No timely verified premium shortlist available yet. Older or cash-only stocks are not substituted.")
             return
-        st.caption(f"Shared F&O universe · technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
+        if _verified_private_admin():
+            st.caption(f"Shared F&O universe · technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
+            with st.expander("Screening diagnostics (admin only)"):
+                st.json(status.get("cash_reasons",{}))
+        else:
+            st.caption(f"Verified market coverage: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} stocks")
         if frame.empty:
             if status["anchor_missing"]:
                 st.info("Previous-session close unavailable for some candidates; no unverified stock is ranked.")
@@ -4316,6 +4327,8 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
                 st.info("Checking premium confirmations…")
             elif status["unavailable"]:
                 st.info("No verified qualifying stock; some premium candles are unavailable.")
+            elif status["technical_covered"]<len(DEFAULT_FNO_TICKERS):
+                st.info("No qualifying stocks yet in verified data. Some securities have incomplete data.")
             else:
                 st.info("No verified stock qualifies for this candle.")
             return

@@ -93,13 +93,58 @@ class PremiumTests(unittest.TestCase):
         # A stock can have a strong green body yet fail relative volume or sector evidence.
         weak=d.copy();weak.iloc[-1,4]=100
         self.assertFalse(p.cash_observation(weak,"1d",DAY,SECTOR)["CashOK"])
-        self.assertFalse(p.cash_observation(d,"1d",DAY,None)["CashOK"])
+        no_peers=p.cash_observation(d,"1d",DAY,None)
+        self.assertTrue(no_peers["CashOK"])  # complete four-way evidence + breakout
+        self.assertLess(no_peers["CashScore"],r["CashScore"])  # never invent peer strength
         self.assertFalse(p.cash_observation(d,"1d",DAY,dict(SECTOR,stock_bar=-1.))["CashOK"])
         missing=d.drop(d.index[-2])
         self.assertIsNone(p.cash_observation(missing,"1d",DAY,SECTOR)["PreviousClose"])
         # Future candle cannot influence a completed-candle test.
         future=d.copy();future.loc[T("2026-12-28")]=[100,999,99,998,9000000]
         self.assertEqual(r,p.cash_observation(future,"1d",DAY,SECTOR))
+
+    def test_early_impulse_needs_real_directional_evidence(self):
+        rng=np.random.default_rng(0);idx=dates()
+        c=100+np.cumsum(rng.normal(-.06,.9,len(idx)))
+        o=c-rng.normal(0,.4,len(idx));h=np.maximum(o,c)+.45;l=np.minimum(o,c)-.45
+        d=pd.DataFrame(dict(Open=o,High=h,Low=l,Close=c,Volume=500000),index=idx)
+        x=max(d.High.iloc[-4:-1])+.05;d.iloc[-1]=[x,x+1.8,x-.1,x+1.7,900000]
+        self.assertTrue(p.cash_observation(d,"1d",DAY,SECTOR)["CashOK"])
+        weak=d.copy();weak.iloc[-1,4]=100
+        self.assertEqual(p.cash_observation(weak,"1d",DAY,SECTOR)["CashReason"],"activity")
+        weak=d.copy();weak.iloc[-1,0]=weak.iloc[-1].Close-.01
+        self.assertEqual(p.cash_observation(weak,"1d",DAY,SECTOR)["CashReason"],"body")
+        stale=p.cash_observation(d.tail(5),"1d",DAY,SECTOR)
+        self.assertFalse(stale["TechnicalData"])
+        self.assertEqual(stale["CashReason"],"history")
+        # A mirrored genuine downward impulse qualifies only in its own direction.
+        bear=d.copy()
+        bear[["Open","Close"]]=220-d[["Open","Close"]]
+        bear["High"]=220-d.Low;bear["Low"]=220-d.High
+        r=p.cash_observation(bear,"1d",DAY,dict(stock_bar=-2,sec_bar=-.3,br_bar=.2,peers=5))
+        self.assertTrue(r["CashOK"]);self.assertEqual(r["Direction"],"SHORT")
+        # The actual premium gate is unchanged, and weak premium never gets rank.
+        premium=daily_option();premium.iloc[-1]=[10,13,9,10.2,400]
+        self.assertIsNone(p.observation(premium,contract(),1000,"1d",DAY))
+
+    def test_closed_session_review_and_fresh_live_boundary(self):
+        weekend=T("2026-12-26 20:00")
+        self.assertTrue(p._timely("5m",DAY,weekend))
+        self.assertFalse(p._timely("5m",DAY,T("2026-12-24 15:31")))
+        self.assertFalse(p._timely("5m",END,weekend))
+        self.assertFalse(p._timely("5m",DAY,T("2026-12-28 09:16")))
+        self.assertFalse(p._timely("5m",END,END+pd.Timedelta(minutes=3)))
+        daily=cash_frame(DAY,[row("TEST.NS",prev=1000,prevday="2026-12-23")])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog={"TEST.NS":[contract()]})
+        intraday=sample()
+        intraday.index=intraday.index+pd.Timedelta(hours=4,minutes=15)
+        # Exact 15:25 start and 15:30 end; the 15:30 row must not be used.
+        self.assertIsNotNone(p.observation(intraday,contract(),1000,"5m",DAY))
+        w=p.PremiumCandleWorker();w.request("5m")
+        w.step(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf in ("1d","5m") else None,
+               lambda c,t,tf:daily_option() if tf=="1d" else intraday,threading.RLock(),weekend)
+        self.assertEqual(w.snapshot("5m",["TEST.NS"],weekend)[1].Stock.tolist(),["TEST"])
+        self.assertTrue(w.snapshot("5m",["TEST.NS"],T("2026-12-28 09:16"))[1].empty)
 
     def test_prior_close_exact_skip_holiday(self):
         d=cash_frame(DAY,[row("A.NS",close=100,prev=95,prevday="2026-12-23")])

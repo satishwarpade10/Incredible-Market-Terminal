@@ -74,7 +74,7 @@ def market_rank_job(tickers, tf):
 
 
 def strict_premium_cash_job(tickers, tf):
-    return Job.make(tuple(dict.fromkeys(tickers)), tf, source_tag="strict_premium_cash_v2")
+    return Job.make(tuple(dict.fromkeys(tickers)), tf, source_tag="strict_premium_cash_v3")
 
 
 def daily_job(tickers, tf, latest_only=True, include_fallback=True):
@@ -188,11 +188,11 @@ class Scheduler:
 
     @staticmethod
     def _tracks_outcome(job):
-        return Scheduler._is_daily_close(job) or dict(job.params).get('source_tag') in {'market_rank_v1','strict_premium_cash_v2'}
+        return Scheduler._is_daily_close(job) or dict(job.params).get('source_tag') in {'market_rank_v1','strict_premium_cash_v3'}
 
     @staticmethod
     def _daily_close_wait(job, now, boundary):
-        return (dict(job.params).get('source_tag') in {'daily_live','strict_premium_cash_v2'} and job.interval == '1d'
+        return (dict(job.params).get('source_tag') in {'daily_live','strict_premium_cash_v3'} and job.interval == '1d'
                 and boundary is not None and now < boundary + nse.PUBLICATION_DELAY)
 
     def read(self, job):
@@ -223,9 +223,12 @@ class Scheduler:
         boundary = job.boundary(now)
         if boundary is None or now < boundary:
             return False
-        if dict(job.params).get('source_tag') == 'strict_premium_cash_v2' and job.interval != '1d':
-            # Intraday momentum is useful only at the current fresh boundary.
-            if not nse.is_market_open(now) or boundary.date()!=now.date() or (now-boundary).total_seconds()>150:
+        if dict(job.params).get('source_tag') == 'strict_premium_cash_v3' and job.interval != '1d':
+            # Fresh in-session candidate; after close allow last-session review,
+            # never label an old candle as a live signal.
+            if nse.is_market_open(now):
+                if boundary.date()!=now.date() or (now-boundary).total_seconds()>150:return False
+            elif now<boundary+nse.PUBLICATION_DELAY:
                 return False
         # These daily-only modules use completed session data. Give providers
         # time to publish the closing price before freezing the day's result.
@@ -295,7 +298,7 @@ class Scheduler:
             bootstrap = (self._is_daily_close(job) and
                          len(job.tickers) == len(self.fin.DEFAULT_FNO_TICKERS) and
                          not retry and self.store.meta(job.key) is None)
-            return (-2 if recent and job.interval=="5m" and dict(job.params).get("source_tag")=="strict_premium_cash_v2" else (-1 if bootstrap else (0 if recent else 1)), int(retry), TF_ORDER.index(job.interval) if recent else 0)
+            return (-2 if recent and job.interval=="5m" and dict(job.params).get("source_tag")=="strict_premium_cash_v3" else (-1 if bootstrap else (0 if recent else 1)), int(retry), TF_ORDER.index(job.interval) if recent else 0)
         # A continuous stream of 5m/10m/15m boundaries must not starve
         # the slower timeframes. Every fourth non-priority dispatch takes
         # the existing round-robin order, while still respecting _due().
@@ -376,7 +379,7 @@ class Scheduler:
             params = dict(job.params)
             if params.get('source_tag') == 'market_rank_v1':
                 frame = self.fin.run_scheduled_market_rank(job.tickers, job.interval, now)
-            elif params.get('source_tag') == 'strict_premium_cash_v2':
+            elif params.get('source_tag') == 'strict_premium_cash_v3':
                 frame = self.fin.run_scheduled_strict_premium_cash(job.tickers,job.interval,now)
             elif params.get('source_tag') == 'daily_live':
                 frame = self.fin.run_scheduled_daily_scan(job.interval, job.tickers,
@@ -394,7 +397,7 @@ class Scheduler:
                 safe = (newest is not None and newest > boundary and
                         newest.date() == boundary.date() and job.interval in scanner_engine.INTRADAY_TFS and
                         params.get('source_tag') in {'daily_live', 'paid_index_setups',
-                            'paid_fno_intraday', 'paid_fno_positional', 'market_rank_v1','strict_premium_cash_v2'})
+                            'paid_fno_intraday', 'paid_fno_positional', 'market_rank_v1','strict_premium_cash_v3'})
                 if not safe:
                     LOG.warning('AUTO SCAN superseded %s candle=%s; newest boundary will be queued', job.label, key)
                     return
