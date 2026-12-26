@@ -19,10 +19,23 @@ def _number(v):
     except (TypeError,ValueError):return None
 
 
+INDEX_DISPLAY_NAMES = {
+    "^NSEI": "NIFTY 50",
+    "^NSEBANK": "NIFTY BANK",
+    "^CNXIT": "NIFTY IT",
+    "^CNXPHARMA": "NIFTY PHARMA",
+    "^CNXFIN": "NIFTY FINANCIAL SERVICES",
+    "^CNXFMCG": "NIFTY FMCG",
+    "^CNXMIDCP": "NIFTY MIDCAP SELECT",
+    "^CNXAUTO": "NIFTY AUTO",
+    "^CNXMETAL": "NIFTY METAL",
+}
+
 def _symbol(v):
     s=str(v).strip()
     if not SYMBOL.fullmatch(s) or s.lower() in ('none','nan','unavailable'):return 'Unavailable'
-    return s[:-3] if s.endswith('.NS') else s
+    # Display labels only: feed symbols and scanner keys remain unchanged.
+    return INDEX_DISPLAY_NAMES.get(s, s[:-3] if s.endswith('.NS') else s)
 
 
 def _time(v):
