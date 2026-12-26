@@ -449,6 +449,9 @@ def start_service(fin):
                     response.raise_for_status()
                     return build_catalog(angel_data._iter_master_items(response.iter_content(chunk_size=65536)),allowed,day)
             PILOT.start(live_feed,MONITOR,load_option_catalog)
+            from premium_candle_rank import PREMIUM_CANDLES
+            PREMIUM_CANDLES.start(PILOT,MONITOR,angel_data.fetch_option_reference_candles,
+                                   scanner_engine.SCAN_LOCK,live_feed.momentum_connected)
         except Exception:
             LOG.exception('Private option research unavailable; cash scanner continues')
         from historical_service import start_history_service

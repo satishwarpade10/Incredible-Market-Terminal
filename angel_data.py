@@ -561,6 +561,31 @@ def _fetch_ohlcv_uncached(ticker: str, interval: str, period: str,
         return None
 
 
+def fetch_option_reference_candles(contract, cutoff):
+    """Read-only NFO historical FIVE_MINUTE OHLCV for a verified master token.
+
+    No Yahoo/cash fallback or guessed quote; share existing API quota and login.
+    """
+    import nse_calendar as nse
+    try:
+        now=nse.as_ist(cutoff)
+        if (not is_enabled() or history_quota_wait()>0 or
+            not str(contract.token).isdigit() or contract.kind not in ("CE","PE") or
+            contract.expiry<now.date()):
+            return None
+        start=(now.normalize()-pd.Timedelta(days=8)).replace(hour=9,minute=15)
+        raw=_candles("NFO",str(contract.token),"FIVE_MINUTE",
+                     start.to_pydatetime(),now.to_pydatetime(),ticker=contract.symbol)
+        if not raw:return None
+        frame=_to_frame(raw)
+        if frame is None:return None
+        frame.index=frame.index.tz_convert(IST)
+        return scanner_engine.completed_bars(frame,"5m",now)
+    except Exception:
+        log.exception("NFO reference candle lookup failed")
+        return None
+
+
 # ---- speed: short-lived memo so identical requests inside one scan/page cycle hit Angel once ----
 _MEMO_TTL_S = 25.0
 _MEMO_MAX = 120

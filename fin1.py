@@ -4237,6 +4237,29 @@ def _render_institutional_shadow(df):
         st.dataframe(pd.DataFrame(q["rows"]).set_index("rank"), width="stretch")
 
 
+def _render_premium_reference_ranking(tickers, timeframe):
+    """Stock-only ranks from real fixed 2%-OTM premium candles, verified research access."""
+    from premium_candle_rank import PREMIUM_CANDLES, MINUTES
+    if timeframe not in MINUTES or not _verified_live_research("fno_index"):
+        return
+    PREMIUM_CANDLES.request(timeframe)
+    @st.fragment(run_every=5.0)
+    def premium_rank():
+        if not _verified_live_research("fno_index"):
+            st.rerun()
+            return
+        PREMIUM_CANDLES.request(timeframe)
+        target, frame = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
+        st.markdown(f"#### Premium Momentum Stock Ranking · {timeframe}")
+        st.caption(f"Completed reference candle: {_scan_candle_label(target)} · verified option history only · limited contract coverage.")
+        if frame.empty:
+            st.info("No verified premium-candle ranking available for this timeframe yet. Cash rankings remain separate below.")
+            return
+        st.dataframe(frame,hide_index=True,width="stretch")
+        st.caption("Momentum observations, not guaranteed moves or option trades. Review-only rows are not fresh momentum candidates. Cash rankings remain separate below.")
+    premium_rank()
+
+
 def _private_render_paid_fno_and_index_tab() -> None:
     if not _verified_live_research("fno_index"):
         st.warning("Verified research access required.")
@@ -4273,6 +4296,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
         tf_choice = st.selectbox("Timeframe", timeframes, index=0 if scan_mode == "Intraday" else 3, key=f"customer_fno_tf_{scan_mode}")
         fno_count = len(DEFAULT_FNO_TICKERS)
         lookback = 10
+    _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS[:fno_count]), tf_choice)
     if scan_mode == "Intraday" and tf_choice == "5m":
         _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
     if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
