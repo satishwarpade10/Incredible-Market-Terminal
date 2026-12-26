@@ -84,9 +84,11 @@ def swing_job(fin, lookback=20, min_return=2.0, above_sma50=True):
                     above_sma50=bool(above_sma50), source_tag='paid_swing_scanner')
 
 
-def investment_job(fin, lookback=30, above_sma200=True):
-    """Exact original investment selection, evaluated on completed daily candles."""
-    return Job.make(fin.INVESTMENT_CANDIDATE_TICKERS, '1d', period='1y',
+def investment_job(fin, lookback=30, above_sma200=True, *, timeframe="1d"):
+    """Selected completed candle timeframe; daily 200-DMA filter stays daily."""
+    if timeframe not in {"1d","1w","1mo"}: raise ValueError("Invalid investment timeframe")
+    return Job.make(fin.INVESTMENT_CANDIDATE_TICKERS, timeframe,
+                    period={"1d":"1y","1w":"3y","1mo":"5y"}[timeframe],
                     lookback_days=int(lookback), above_sma200=bool(above_sma200),
                     source_tag='paid_investment_scanner')
 
@@ -105,7 +107,7 @@ def standard_jobs(fin):
             job = daily_job(fin.DEFAULT_FNO_TICKERS[:count], tf)
             jobs.setdefault(job.key, job)
     # The original UI defaults, prepared even when nobody opens these modules.
-    for job in (swing_job(fin), investment_job(fin)):
+    for job in (swing_job(fin), *(investment_job(fin,timeframe=tf) for tf in ("1d","1w","1mo"))):
         jobs.setdefault(job.key, job)
     return jobs
 

@@ -1396,3 +1396,8 @@ def institutional_observation(df, tf, cutoff, *, investment=False, sector_ctx=No
         return investment_observation(d) if investment else trading_observation(d, tf, sector_ctx)
     except (TypeError, ValueError, KeyError, OverflowError):
         return None
+
+def rank_with_institutional_context(frame, trading_rows, investment_rows, *, timeframe, horizon):
+    """Merge independent research evidence only after original eligibility/enrichment."""
+    from institutional_quant import hybrid_rank
+    return hybrid_rank(frame, trading_rows, investment_rows, timeframe=timeframe, horizon=horizon)

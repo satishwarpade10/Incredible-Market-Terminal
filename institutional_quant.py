@@ -182,3 +182,89 @@ def rank_investment(rows):
     f=f.sort_values(["score","ticker"],ascending=[False,True],kind="stable")
     return [dict({k:round(v,3) if isinstance(v,float) else v for k,v in r.items()},rank=i)
             for i,r in enumerate(f.to_dict("records"),1)]
+
+# Separate horizons; these are research weights, not calibrated probabilities.
+HYBRID_WEIGHTS = {"intraday": (80,15,5), "positional": (65,20,15),
+                  "investment": (40,15,45)}
+
+def investment_context(rows):
+    """Cross-sectional, direction-aware daily factor ranks.
+    Invert only directional momentum for shorts, not liquidity/volatility/drawdown.
+    No ranking when fewer than ten comparable unique securities are available.
+    """
+    if len(rows)<10: return {}
+    f=pd.DataFrame(rows).drop_duplicates("ticker",keep=False)
+    fields=["momentum_6_1_pct","momentum_3_1_pct","annualized_vol_pct",
+            "drawdown_60_pct","median_value_cr_proxy"]
+    if not set(fields).issubset(f): return {}
+    f[fields]=f[fields].apply(pd.to_numeric,errors="coerce")
+    f=f.loc[np.isfinite(f[fields]).all(axis=1)&f.annualized_vol_pct.gt(0)&f.median_value_cr_proxy.gt(0)]
+    if len(f)<10:return {}
+    risk=f.annualized_vol_pct
+    m6=f.momentum_6_1_pct/risk; m3=f.momentum_3_1_pct/risk
+    nondirectional=.20*(-risk).rank(pct=True)+.10*f.drawdown_60_pct.rank(pct=True)+.10*f.median_value_cr_proxy.rank(pct=True)
+    long=100*(.40*m6.rank(pct=True)+.20*m3.rank(pct=True)+nondirectional)
+    short=100*(.40*(-m6).rank(pct=True)+.20*(-m3).rank(pct=True)+nondirectional)
+    return {t:(float(a),float(b)) for t,a,b in zip(f.ticker,long,short)}
+
+def hybrid_rank(frame, trading_rows, investing_rows, *, horizon, timeframe):
+    """Reorder only already-eligible candidates within their original priority.
+    No new entries, exits, or option validation. No cross-timeframe pooling.
+    Missing evidence is marked absent and cannot introduce a bonus.
+    Confirmed opposite institutional expansion supplies contrary evidence;
+    a watch cannot demote an existing confirmed opposite-side signal.
+    """
+    if frame is None or frame.empty or "TechnicalScore" not in frame or "Ticker" not in frame:return frame
+    if horizon not in HYBRID_WEIGHTS: raise ValueError("Unknown ranking horizon")
+    if "Timeframe" in frame and not frame.Timeframe.astype(str).eq(timeframe).all():
+        raise ValueError("Cannot combine different candle timeframes")
+    df=frame.copy().reset_index(drop=True)
+    def numeric(name,default=0):
+        return pd.to_numeric(df.get(name,pd.Series(default,index=df.index)),errors="coerce").replace([np.inf,-np.inf],np.nan)
+    trading={r["ticker"]:r for r in trading_rows if r.get("stage") in {"Expansion","Watch"}}
+    investing=investment_context(investing_rows)
+    # Original 5m priority and tier/spike still precede combined evidence.
+    accel=numeric("AccelerationPriority").fillna(0)
+    base=numeric("TechnicalScore").clip(0,100)
+    a=numeric("AccelerationScore",np.nan).clip(0,100)
+    if horizon!="investment":base=a.where(accel.gt(0)&a.notna(),base)
+    wt, wq, wi=HYBRID_WEIGHTS[horizon]
+    combined=[]; qvalues=[]; ivalues=[]; coverage=[]
+    for i,r in df.iterrows():
+        b=base.iloc[i]; q=None; inv=None
+        direction="LONG" if horizon=="investment" else str(r.get("Direction","")).upper()
+        if direction not in ("LONG","SHORT"): direction=""
+        tr=trading.get(r.Ticker)
+        if tr and direction:
+            try:
+                ts=float(tr.get("score"))
+                if np.isfinite(ts) and 0<=ts<=100:
+                    if tr.get("side")==direction:q=ts
+                    elif tr.get("stage")=="Expansion" and tr.get("side") in ("LONG","SHORT"):q=0.
+            except (TypeError,ValueError):pass
+        if direction and r.Ticker in investing:
+            inv=investing[r.Ticker][direction=="SHORT"]
+        # Missing components leave the original score as fallback; this is
+        # exactly equivalent to allocating their weight back to the baseline.
+        score=float(b) if np.isfinite(b) else np.nan
+        if np.isfinite(score):
+            if q is not None:score+=wq/100*(q-b)
+            if inv is not None:score+=wi/100*(inv-b)
+        combined.append(round(score,4) if np.isfinite(score) else np.nan)
+        qvalues.append(q);ivalues.append(inv)
+        coverage.append("Both models" if q is not None and inv is not None else
+                        "Trading model" if q is not None else
+                        "Investment context" if inv is not None else "Original only")
+    df["CombinedRankScore"]=combined;df["QuantTradingScore"]=qvalues
+    df["QuantInvestmentScore"]=ivalues;df["CombinedEvidence"]=coverage
+    # Keep the original rank on ties, including unavailable-score rows.
+    df["_original_order"]=np.arange(len(df))
+    df["_accel"]=accel if horizon!="investment" else 0
+    df["_tier"]=numeric("PremiumTier").fillna(0).where(accel.eq(0),0) if horizon!="investment" else 0
+    df["_spike"]=numeric("MomentumSpike").fillna(0).where(accel.eq(0),0) if horizon!="investment" else 0
+    if any(x is not None for x in qvalues+ivalues):
+        df=df.sort_values(["_accel","_tier","_spike","CombinedRankScore","_original_order"],
+                      ascending=[False,False,False,False,True],na_position="last",kind="stable")
+    df=df.drop(columns=["_original_order","_accel","_tier","_spike"]).reset_index(drop=True)
+    df["QualityRank"]=np.arange(1,len(df)+1)
+    return df

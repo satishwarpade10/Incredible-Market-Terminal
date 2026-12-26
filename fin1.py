@@ -133,7 +133,7 @@ TIMEFRAME_SPECS: List[Tuple[str, str, str]] = [
 
 
 PAID_FNO_TIMEFRAMES = ["5m", "10m", "15m", "30m", "1h", "4h", "1d", "1w", "1mo"]
-PAID_FNO_PERIODS = {"5m":"5d","10m":"5d","15m":"5d","30m":"30d","1h":"30d","4h":"30d","1d":"1y","1w":"3y","1mo":"5y"}
+PAID_FNO_PERIODS = {"5m":"1mo","10m":"1mo","15m":"1mo","30m":"30d","1h":"30d","4h":"30d","1d":"1y","1w":"3y","1mo":"5y"}
 
 def _resample_nse_intraday(df: pd.DataFrame, minutes: int, source_minutes: Optional[int] = None,
                            completed_as_of: Optional[pd.Timestamp] = None) -> pd.DataFrame:
@@ -2520,14 +2520,14 @@ def _direction_style(df: pd.DataFrame, *, snapshot_movement=False):
         return [f"background-color: {color}; color: {ink}" if color else ""] * len(row)
     return df.style.apply(style_row, axis=1).format(precision=2)
 
-_COMPACT_RENAME = {"TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
+_COMPACT_RENAME = {"QualityRank": "Rank", "CombinedRankScore": "Combined", "TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
                    "Target2R": "T2", "RewardRisk": "R:R", "RiskPct": "Risk%", "TechnicalEvidence": "Why",
                    "PremiumTier": "Tier", "MomentumSpike": "Spike", "PriceActionScore": "PA",
                    "EntryPattern": "Pattern", "StructureScore": "Str", "TierChecks": "Checks",
                    "PriorRedRun": "Run", "RedLegScore": "Leg",
                    "AccelerationMode": "5m Momentum", "AccelerationSignalIST": "5m Signal Time",
                    "AccelerationLocalRVOL": "Local RVOL"}
-_COMPACT_ORDER = ["Ticker", "Direction", "Timeframe", "5m Momentum", "5m Signal Time", "Local RVOL", "Tier", "Spike", "Pattern", "Grade", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
+_COMPACT_ORDER = ["Rank", "Ticker", "Direction", "Timeframe", "5m Momentum", "5m Signal Time", "Local RVOL", "Tier", "Spike", "Pattern", "Grade", "Combined", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
                   "R:R", "Risk%", "Qty", "Why"]
 
 
@@ -2626,6 +2626,40 @@ def _cached_daily_bias(tickers: Tuple[str, ...], daily_key: str, *, worker=False
             _DAILY_BIAS_CACHE.pop(next(iter(_DAILY_BIAS_CACHE)))
         _DAILY_BIAS_CACHE[key] = (now + 900, dict(bias))
     return bias
+
+
+_QUANT_DAILY_CONTEXT = {}
+
+def _cached_institutional_daily(tickers, boundary):
+    """Same-or-earlier completed daily date; never use later closes in weekly/monthly ranking."""
+    end = scanner_engine.expected_completed_end("1d", boundary)
+    if end is None:
+        return [], {}
+    key = (tuple(tickers), str(end))
+    now = time_module.monotonic()
+    with _CLOSED_CACHE_LOCK:
+        hit = _QUANT_DAILY_CONTEXT.get(key)
+        if hit and now < hit[0]:
+            return list(hit[1]), dict(hit[2])
+    frames = _scan_batch_ohlcv(list(tickers), "1d", "1y", completed_only=True, cutoff=end)
+    rows, above200 = [], {}
+    for ticker, df in frames.items():
+        try:
+            verified = _verified_completed_history(df,"1d",end,end)
+            if verified is None:
+                continue
+            if len(verified)>=200:
+                above200[ticker] = bool(verified.Close.iloc[-1]>=verified.Close.tail(200).mean())
+            q = scanner_engine.institutional_observation(verified,"1d",end,investment=True)
+            if q is not None:
+                rows.append({"ticker":ticker,**q})
+        except (ValueError,TypeError,KeyError):
+            continue
+    with _CLOSED_CACHE_LOCK:
+        while len(_QUANT_DAILY_CONTEXT)>=6:
+            _QUANT_DAILY_CONTEXT.pop(next(iter(_QUANT_DAILY_CONTEXT)))
+        _QUANT_DAILY_CONTEXT[key] = (now+900,tuple(rows),dict(above200))
+    return rows, above200
 
 
 _WARM_READY = {}
@@ -2874,7 +2908,7 @@ def _scan_custom_universe_core(
     elif not use_new and interval == "1d":
         ohlcv_map = _scan_batch_ohlcv(list(tickers_tuple), "1d", PAID_FNO_PERIODS[interval])
     elif interval in PAID_FNO_TIMEFRAMES:
-        ohlcv_map = _fetch_paid_timeframe(list(tickers_tuple), interval, scan_cutoff if use_new else None,
+        ohlcv_map = _fetch_paid_timeframe(list(tickers_tuple), interval, scan_cutoff if (use_new or source_tag=="paid_investment_scanner") else None,
                                           recover_stale=(not _precompute or _scheduled_cutoff is not None),
                                           recovery_limit=6 if _scheduled_cutoff is not None else None)
     else:
@@ -2926,37 +2960,51 @@ def _scan_custom_universe_core(
     quant_enabled = source_tag in {"paid_fno_intraday", "paid_fno_positional", "paid_swing_scanner", "paid_investment_scanner"}
     quant_investment = source_tag == "paid_investment_scanner"
     quant_rows = []
+    investment_rows = []
+    investment_above200 = {}
+    if quant_enabled and interval!="1d" and expected is not None:
+        try:
+            investment_rows, investment_above200 = _cached_institutional_daily(tickers_tuple, expected)
+        except Exception:
+            logging.getLogger("imt.market_data").exception("Daily institutional context unavailable; original rank retained if needed")
     quant_missing = set(missing_or_stale)
     def quant_meta():
         if not quant_enabled:
             return {}
         from institutional_quant import rank_trading, rank_investment
-        ranked = rank_investment(quant_rows) if quant_investment else rank_trading(quant_rows)
+        evaluated_rows = investment_rows if quant_investment else quant_rows
+        ranked = rank_investment(investment_rows) if quant_investment else rank_trading(quant_rows)
         return {"imt_institutional_shadow": {"boundary": str(expected), "timeframe": interval,
             "mode": "investment" if quant_investment else "trading",
-            "universe": len(set(tickers_tuple)), "evaluated": len(quant_rows),
-            "missing_or_insufficient": len(set(tickers_tuple)-{r["ticker"] for r in quant_rows}),
+            "universe": len(set(tickers_tuple)), "evaluated": len(evaluated_rows),
+            "missing_or_insufficient": len(set(tickers_tuple)-{r["ticker"] for r in evaluated_rows}),
             "rows": ranked}}
     for tkr in list(ohlcv_map):
         df = ohlcv_map.pop(tkr)  # free each processed frame rather than retaining the whole universe
         if quant_enabled and tkr not in quant_missing:
             try:
                 q = scanner_engine.institutional_observation(df, interval, scan_cutoff,
-                            investment=quant_investment, sector_ctx=sector_ctx_map.get(tkr))
+                            investment=False, sector_ctx=sector_ctx_map.get(tkr))
                 if q is not None:
                     quant_rows.append({"ticker": tkr, **q})
+                if interval=="1d":
+                    inv = scanner_engine.institutional_observation(df, "1d", scan_cutoff, investment=True)
+                    if inv is not None:
+                        investment_rows.append({"ticker":tkr,**inv})
             except Exception:
                 logging.getLogger("imt.market_data").exception("Institutional shadow unavailable for %s", tkr)
         if tkr in unavailable:
             continue  # do not mix older symbol candles into a new daily scan
-        if use_new:
+        if use_new or quant_investment:
+            if tkr in quant_missing:
+                continue
             df = scanner_engine.completed_bars(df, interval, scan_cutoff)
             if df is None or df.empty:
                 continue
             df = scanner_engine._clean(df)
         required_bars = max(
             lookback_days + 2,
-            200 if above_sma200 else (50 if above_sma50 else 20),
+            200 if above_sma200 and not (quant_investment and interval!="1d") else (50 if above_sma50 else 20),
         )
         if df is None or len(df) < required_bars:
             continue
@@ -2979,8 +3027,12 @@ def _scan_custom_universe_core(
             continue
         if above_sma50 and (not np.isfinite(sma50) or last_close < sma50):
             continue
-        if above_sma200 and (not np.isfinite(sma200) or last_close < sma200):
-            continue
+        if above_sma200:
+            if quant_investment and interval!="1d":
+                if investment_above200.get(tkr) is not True:
+                    continue
+            elif not np.isfinite(sma200) or last_close < sma200:
+                continue
 
         ev = None
         if use_new:
@@ -3100,6 +3152,13 @@ def _scan_custom_universe_core(
             result = scanner_engine.rank_scan(result)
             if "QualityRank" in result.columns:
                 result["QualityRank"] = np.arange(1, len(result) + 1)
+    if quant_enabled:
+        horizon = "investment" if quant_investment else ("intraday" if interval in {"5m","10m","15m","30m"} and engine_kind=="intraday" else "positional")
+        try:
+            result = scanner_engine.rank_with_institutional_context(result, quant_rows, investment_rows,
+                        timeframe=interval, horizon=horizon)
+        except Exception:
+            logging.getLogger("imt.market_data").exception("Combined rank unavailable; preserving original ranking")
     logging.getLogger("imt.market_data").warning("Scan %s %s: data %.2fs, technical %.2fs, ranking %.2fs, total %.2fs", source_tag, interval, data_elapsed, technical_elapsed, time_module.perf_counter()-started-data_elapsed-technical_elapsed, time_module.perf_counter()-started)
     result.attrs.update(imt_full_fresh_universe=full_fresh_universe,
                         imt_missing_or_stale=missing_or_stale, imt_universe_size=len(set(tickers_tuple)))
@@ -3134,10 +3193,11 @@ def _add_precision_intelligence(df: pd.DataFrame, engine: str) -> pd.DataFrame:
     sma50 = pd.to_numeric(out.get("SMA50"), errors="coerce")
     sma200 = pd.to_numeric(out.get("SMA200"), errors="coerce")
     mom = pd.to_numeric(out.get("MomentumReturnPct", out.get("DayChgPct")), errors="coerce")
-    add(close > sma20, 12, "Above 20-DMA")
-    add((sma50.notna()) & (close > sma50), 14, "Above 50-DMA")
-    add((sma200.notna()) & (close > sma200), 14, "Above 200-DMA")
-    add((sma20.notna()) & (sma50.notna()) & (sma20 > sma50), 10, "20-DMA above 50-DMA")
+    unit = "DMA" if out.get("Timeframe", pd.Series("1d",index=out.index)).eq("1d").all() else "period MA"
+    add(close > sma20, 12, f"Above 20-{unit}")
+    add((sma50.notna()) & (close > sma50), 14, f"Above 50-{unit}")
+    add((sma200.notna()) & (close > sma200), 14, f"Above 200-{unit}")
+    add((sma20.notna()) & (sma50.notna()) & (sma20 > sma50), 10, f"20-{unit} above 50-{unit}")
     add(mom > 0, 10, "Positive momentum")
     add(mom >= 2, 6, "Momentum expansion")
     rsi = pd.to_numeric(out.get("RSI14", pd.Series(np.nan, index=out.index)), errors="coerce")
@@ -3497,15 +3557,60 @@ def render_paid_swing_trading_tab() -> None:
         render_historical_tier_lab("trend_analytics", SWING_CANDIDATE_TICKERS, "swing")
 
 
+def _render_ranked_investment_market():
+    """Full-universe factual selected-candle movement; no research access bypass."""
+    from market_data_service import get_service,market_rank_job
+    from customer_view import project_market_ranking
+    if not _paid_analytics_access("investment"):
+        st.warning("Subscription access could not be verified.")
+        return
+    tf=st.selectbox("Timeframe",["1d","1w","1mo"],index=0,key="ranked_investment_tf")
+    tickers=tuple(INVESTMENT_CANDIDATE_TICKERS)
+    st.markdown(f"#### Ranked Investment Stocks · {tf}")
+    st.caption("All available long-term universe stocks · observed completed-candle movement, not a predictive ranking.")
+    service=get_service()
+    refresh=st.button("Refresh ranking",key="ranked_investment_refresh",width="stretch")
+    if service is None:
+        st.info("Automatic market ranking is temporarily unavailable.")
+        return
+    job=market_rank_job(tickers,tf)
+    changed=st.session_state.get("ranked_investment_job")!=job.key
+    st.session_state["ranked_investment_job"]=job.key
+    service.request([job],priority=bool(changed or refresh))
+    @st.fragment(run_every=5.0)
+    def show_rank():
+        if not _paid_analytics_access("investment"):
+            st.warning("Subscription access could not be verified.")
+            return
+        current=service.read(job)
+        frame=current["frame"]
+        if frame is None:
+            service.request([job],priority=False)
+            st.info("Preparing completed-candle rankings automatically.")
+            return
+        boundary=current["boundary"]
+        latest=boundary==current["target"]
+        view=project_market_ranking(frame,boundary=boundary,latest=latest)
+        st.caption(f"{len(view)}/{len(tickers)} stocks with verified data · candle {_scan_candle_label(boundary)}")
+        if not latest:
+            st.warning("Showing last verified ranking; newer candle is being prepared.")
+        if view.empty:
+            st.info("No verified completed-candle results yet.")
+            return
+        _render_customer_cards(view,f"ranked_investment_{tf}",download_name=f"investment_{tf}_market_ranking.csv")
+    show_rank()
+
+
 def render_paid_investment_tab() -> None:
     if _verified_live_research("investment"):
         _private_render_paid_investment_tab()
         return
     if _render_subscription_gate(module_key="investment", title="Long-Term Market Analytics",
-        subtitle="User-selected historical price data, moving averages and descriptive statistics.",
+        subtitle="Ranked long-term securities by completed daily, weekly or monthly candle movement.",
         plans=[("Long-Term Analytics Annual", "₹5,000 / year", "Annual analytics access")]):
-        st.caption("Choose securities to explore market data with your active subscription.")
-        render_objective_analytics("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, default_timeframe="1w", historical=True, module_key="investment")
+        _render_ranked_investment_market()
+        if st.toggle("Custom watchlist / market analytics",value=False,key="investment_custom_watchlist"):
+            render_objective_analytics("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, default_timeframe="1w", historical=True, module_key="investment")
         render_historical_tier_lab("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, "investment")
 
 
@@ -3605,7 +3710,10 @@ def _render_subscriber_research_table(df, key, module_key):
         st.warning("Research access could not be verified.")
         return
     view = _subscriber_research_projection(_scanner_display_df(df))
-    st.caption("Priority order · #1 is the first stock in the latest shortlist. Filters preserve this order.")
+    if "CombinedRankScore" in df.columns:
+        st.caption("Priority order · #1 is first. Experimental combined research ranking uses timeframe and daily evidence; filters preserve rank.")
+    else:
+        st.caption("Priority order · #1 is first. Original ranking; combined research will appear at the next verified scan.")
     if key == "fno_setups":
         st.caption("F&O underlying stocks · option premium, strike, expiry and contract liquidity are not verified by this list.")
     _render_customer_cards(view, key, download_name=f"{key}_stock_list.csv")
@@ -4098,7 +4206,7 @@ def _render_institutional_shadow(df):
         except (TypeError, ValueError):
             fresh = False
         st.caption(f"{q['timeframe']} · {q['boundary']} · {'current completed boundary' if fresh else 'older / unverified boundary'} · {q['evaluated']}/{q['universe']} evaluated")
-        st.caption("Independent shadow ranking. Existing scanner priority is unchanged. Price/volume proxies are not FII/DII trades, actual turnover, option liquidity or guaranteed returns.")
+        st.caption("Independent research detail. Combined ranking preserves original entry eligibility and priority tiers. Price/volume proxies are not FII/DII trades, actual turnover, option liquidity or guaranteed returns.")
         if q.get("mode") == "investment":
             st.caption("Price-only risk-adjusted momentum, volatility, drawdown and liquidity. No fundamental quality/value or confirmed corporate-action adjustment; minimum 10 eligible stocks.")
         if not q.get("rows"):
@@ -4373,7 +4481,7 @@ def _private_render_paid_investment_tab() -> None:
     if admin:
         c1, c2 = st.columns([1.5, 1.5])
         with c1:
-            inv_lb = st.selectbox("Medium/long lookback (days)", list(range(1, 31)), index=29, key="inv_lb_days")
+            inv_lb = st.selectbox("Medium/long lookback (selected timeframe bars)", list(range(1, 31)), index=29, key="inv_lb_days")
         with c2:
             require_200dma = st.checkbox("Require price above 200-DMA", value=True, key="inv_req_200dma")
     else:
@@ -4383,7 +4491,8 @@ def _private_render_paid_investment_tab() -> None:
         st.session_state["paid_inv_df"] = None
         st.error("Automatic scanner is not running. Check Render startup logs." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
-    job = investment_job(sys.modules[__name__], inv_lb, require_200dma)
+    inv_tf = st.selectbox("Timeframe", ["1d","1w","1mo"], index=0, key="inv_research_tf")
+    job = investment_job(sys.modules[__name__], inv_lb, require_200dma, timeframe=inv_tf)
     changed = st.session_state.get("imt_investment_auto_selection") != job.key
     st.session_state["imt_investment_auto_selection"] = job.key
     clicked = st.button("Scan", type="primary", key="btn_paid_inv_scan", width="stretch")
@@ -4395,7 +4504,7 @@ def _private_render_paid_investment_tab() -> None:
         st.warning("No investment stocks matched the 200-DMA filter right now." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"**All ranked Investment candidates ({len(df)})**" if admin else "#### Long-Term Stock Shortlist")
+    st.markdown(f"**All ranked Investment candidates · {inv_tf} ({len(df)})**" if admin else f"#### Long-Term Stock Shortlist · {inv_tf}")
     _render_scan_table(df, "invest_setups", "investment")
     pick = st.selectbox("Stock Chart Analysis (investment stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="inv_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):
@@ -4410,8 +4519,8 @@ def _private_render_paid_investment_tab() -> None:
         render_realtime_stock_chart(key_prefix="investment",
             module_key="investment",
             ticker=str(pick),
-            interval="1d",
-            period="1y",
+            interval=inv_tf,
+            period=PAID_FNO_PERIODS[inv_tf],
             stop_loss=row.get("StopLoss"),
             target_1r=row.get("Target1R"),
             target_2r=row.get("Target2R"),
