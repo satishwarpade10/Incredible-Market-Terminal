@@ -1,115 +1,181 @@
+"""Synthetic checks only; no real option signals or market data claimed."""
 import unittest
 import threading
-from datetime import date
-from types import SimpleNamespace
-from unittest.mock import Mock
-import pandas as pd
-import premium_candle_rank as p
-from option_momentum import Contract
 import ast
 import logging
 from pathlib import Path
 from typing import List, Optional
-import scanner_engine
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
+import numpy as np
+import pandas as pd
+import premium_candle_rank as p
+import nse_calendar as n
+import scanner_engine
+from option_momentum import Contract
 
 T=lambda s:pd.Timestamp(s,tz="Asia/Kolkata")
-END=T("2026-12-24 11:15")
+END=T("2026-12-24 11:15");DAY=T("2026-12-24 15:30")
 def contract(strike=1020,kind="CE",token="1",ticker="TEST.NS"):
     return Contract(ticker,token,f"{ticker[:-3]}28JAN27{strike}{kind}",date(2027,1,28),strike,kind,500)
-
 def sample():
     idx=pd.DatetimeIndex([t for day in ["2026-12-21","2026-12-22","2026-12-23","2026-12-24"]
          for t in pd.date_range(T(day+" 09:15"),T(day+" 11:10"),freq="5min")])
     d=pd.DataFrame([[10,10.5,9.5,10.2,100]]*len(idx),index=idx,columns=p.COLS)
     d.loc[END-pd.Timedelta(minutes=5)]=[10,13.1,9.9,13,400]
-    d.loc[END]=[13,99,12,98,90000] # still forming, exclude
+    d.loc[END]=[13,99,12,98,90000]
     return d
+def dates(target=DAY,periods=110,count=64):
+    return pd.DatetimeIndex([x for x in pd.date_range(end=target.normalize(),periods=periods,freq='D') if n.session(x.date()) is not None][-count:])
+def stock():
+    idx=dates();rng=np.random.default_rng(9)
+    c=100+np.cumsum(rng.normal(.35,.75,len(idx)))
+    o=c-rng.normal(.25,.4,len(idx));h=np.maximum(o,c)+.5;l=np.minimum(o,c)-.5
+    d=pd.DataFrame(dict(Open=o,High=h,Low=l,Close=c,Volume=500000),index=idx)
+    x=max(d.High.iloc[-4:-1])+.1;d.iloc[-1]=[x,x+2.1,x-.1,x+2,900000];return d
+def daily_option():
+    d=pd.DataFrame([[10,10.5,9.5,10.2,100]]*12,index=dates(count=12),columns=p.COLS)
+    d.iloc[-1]=[10,13.1,9.9,13,400]
+    return d
+def cash_frame(target,rows):
+    d=pd.DataFrame(rows);d.attrs["imt_scheduler_boundary"]=str(target)
+    return d
+def row(ticker,close=1020,ok=True,direction="LONG",score=85,prev=None,prevday=None,session="2026-12-24"):
+    return dict(Symbol=ticker,Session=session,Close=close,PreviousClose=prev,PreviousSession=prevday,
+                CashOK=ok,Direction=direction,CashScore=score,TechnicalData=True)
+SECTOR=dict(stock_bar=2.,sec_bar=.3,br_bar=.8,peers=5)
 
 class PremiumTests(unittest.TestCase):
-    def test_strike_selection(self):
-        cs=[contract(1010,token="2"),contract(1020),contract(1030,token="3"),
-            contract(980,"PE","4"),contract(960,"PE","5")]
-        self.assertEqual(p.reference_contract(cs,1000,"CE").token,"1")
-        self.assertEqual(p.reference_contract(cs,1000,"PE").token,"4")
-        self.assertIsNone(p.reference_contract([contract(1050)],1000,"CE"))
-        self.assertIsNone(p.reference_contract(cs,0,"CE"))
+    def test_strike_selection_date_boundary(self):
+        cs=[contract(1020,token="1"),contract(1050,token="2"),contract(980,"PE","3"),contract(950,"PE","4")]
+        self.assertEqual(p.reference_contract(cs,1000,"CE",date(2026,12,15)).token,"2")
+        self.assertEqual(p.reference_contract(cs,1000,"PE",date(2026,12,15)).token,"4")
+        self.assertEqual(p.reference_contract(cs,1000,"CE",date(2026,12,16)).token,"1")
+        self.assertEqual(p.reference_contract(cs,1000,"PE",date(2026,12,16)).token,"3")
+        self.assertEqual(p.distance_for(date(2027,1,1)),.05)
+        self.assertIsNone(p.reference_contract([contract(1020)],1000,"CE",date(2026,12,15)))
+        self.assertIsNone(p.reference_contract(cs,0,"CE",date(2026,12,15)))
 
-    def test_actual_premium_only_and_no_lookahead(self):
+    def test_actual_premium_no_lookahead_and_no_weak_rows(self):
         r=p.observation(sample(),contract(),1000,"5m",END)
         self.assertIsNotNone(r)
-        self.assertEqual(r["Close (₹)"],13)
-        self.assertEqual(r["Premium move (%)"],30)
-        self.assertEqual(r["_rvol"],4)
-        self.assertTrue(r["_solid"])
-        self.assertTrue(r["_horizon"])
+        self.assertAlmostEqual(r["_premium_move"],30)
         cut=sample().drop(END)
         self.assertEqual(r,p.observation(cut,contract(),1000,"5m",END))
         self.assertIsNone(p.observation(cut.drop(END-pd.Timedelta(minutes=5)),contract(),1000,"5m",END))
+        for invalid in ([10,13.1,9.9,10.1,400],[10,13.1,9.9,9.95,400],[10,13.1,9.9,13,100]):
+            weak=cut.copy();weak.iloc[-1]=invalid
+            self.assertIsNone(p.observation(weak,contract(),1000,"5m",END))
+
+    def test_actual_daily_option(self):
+        d=daily_option()
+        self.assertIsNotNone(p.observation(d,contract(),1000,"1d",DAY))
+        self.assertIsNone(p.observation(d.iloc[:-1],contract(),1000,"1d",DAY))
+        weak=d.copy();weak.iloc[-1]=[10,13,9,10.3,400]
+        self.assertIsNone(p.observation(weak,contract(),1000,"1d",DAY))
 
     def test_aggregation_exact_grid(self):
-        d=sample()
-        out=p.aggregate(d,"30m",END)
+        d=sample();out=p.aggregate(d,"30m",END)
         self.assertEqual(out.index[-1],T("2026-12-24 10:45"))
         self.assertEqual(out.iloc[-1].Volume,900)
         self.assertEqual(out.iloc[-1].Close,13)
         missing=d.drop(T("2026-12-24 11:00"))
         self.assertIsNone(p.observation(missing,contract(),1000,"30m",END))
         self.assertEqual(p.aggregate(d,"1h",END).index[-1],T("2026-12-24 10:15"))
-        self.assertEqual(p.aggregate(d,"10m",END).index[-1],T("2026-12-24 11:05"))
 
-    def test_rank_stock_projection_and_dedup(self):
-        r=p.observation(sample(),contract(),1000,"5m",END)
-        weaker=dict(r,Option="TEST28JAN27980PE",_score=r["_score"]-1)
-        other=dict(r,Stock="SECOND",Option="SECOND28JAN27980PE",_solid=False,_score=100)
-        ranked=p.rank_view([weaker,r,other])
-        self.assertEqual(list(ranked.columns),p.STOCK_COLUMNS)
-        self.assertEqual(ranked.Stock.tolist(),["TEST","SECOND"])
-        self.assertEqual(ranked.Direction.tolist(),["LONG","SHORT"])
-        self.assertEqual(ranked.Observation.tolist(),["Momentum","Review only"])
-        self.assertEqual(ranked.Rank.tolist(),[1,2])
+    def test_cash_technical_gate_and_true_prior_day(self):
+        d=stock();r=p.cash_observation(d,"1d",DAY,SECTOR)
+        self.assertTrue(r["CashOK"]);self.assertEqual(r["Direction"],"LONG")
+        self.assertEqual(r["PreviousClose"],d.Close.iloc[-2])
+        self.assertEqual(r["PreviousSession"],"2026-12-23")
+        # A stock can have a strong green body yet fail relative volume or sector evidence.
+        weak=d.copy();weak.iloc[-1,4]=100
+        self.assertFalse(p.cash_observation(weak,"1d",DAY,SECTOR)["CashOK"])
+        self.assertFalse(p.cash_observation(d,"1d",DAY,None)["CashOK"])
+        self.assertFalse(p.cash_observation(d,"1d",DAY,dict(SECTOR,stock_bar=-1.))["CashOK"])
+        missing=d.drop(d.index[-2])
+        self.assertIsNone(p.cash_observation(missing,"1d",DAY,SECTOR)["PreviousClose"])
+        # Future candle cannot influence a completed-candle test.
+        future=d.copy();future.loc[T("2026-12-28")]=[100,999,99,998,9000000]
+        self.assertEqual(r,p.cash_observation(future,"1d",DAY,SECTOR))
 
-    def test_worker_anchor_fixed_and_stale_rejected(self):
-        start=int((END-pd.Timedelta(minutes=5)).timestamp())
-        bar=SimpleNamespace(start=start,covered=True,first=start+2,o=1000)
-        monitor=SimpleNamespace(lock=threading.RLock(),allowed={"TEST.NS"},
-            states={"TEST.NS":SimpleNamespace(bars=[bar])},
-            option_inputs=lambda _:([("TEST.NS",1040)],[]))
-        pilot=SimpleNamespace(lock=threading.RLock(),day=END.date(),
-            catalog={"TEST.NS":[contract(),contract(1060,token="2")]})
+    def test_prior_close_exact_skip_holiday(self):
+        d=cash_frame(DAY,[row("A.NS",close=100,prev=95,prevday="2026-12-23")])
+        self.assertEqual(p.prior_close(d,"A.NS",T("2026-12-28 09:20")),100)
+        self.assertEqual(p.prior_close(d,"A.NS",END),95)
+        self.assertIsNone(p.prior_close(d,"A.NS",T("2026-12-29 09:20")))
+        d.loc[0,"PreviousSession"]="2026-12-22"
+        self.assertIsNone(p.prior_close(d,"A.NS",END))
+
+    def test_worker_cash_and_premium_required_stock_only(self):
+        # Weak cash never triggers an NFO call, and weak actual NFO never gets rank.
+        daily=cash_frame(DAY,[row("GOOD.NS",close=1020,prev=1000,prevday="2026-12-23"),
+                              row("WEAKCASH.NS",ok=False,prev=1000,prevday="2026-12-23"),
+                              row("WEAKOPT.NS",prev=1000,prevday="2026-12-23"),
+                              row("MISSING.NS",prev=None,prevday=None)])
+        catalog={t:[contract(ticker=t,token=str(i),strike=1020),contract(ticker=t,token=str(10+i),strike=1050)] for i,t in enumerate(daily.Symbol,1)}
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog=catalog)
         calls=[]
-        def fetch(c,t):calls.append((c.token,t));return sample()
-        w=p.PremiumCandleWorker()
-        w.step(pilot,monitor,fetch,threading.RLock(),END+pd.Timedelta(seconds=10))
-        self.assertEqual(calls,[("1",END)])
-        self.assertEqual(w.snapshot("5m",["TEST.NS"],END)[1].Stock.tolist(),["TEST"])
-        self.assertTrue(w.snapshot("5m",["TEST.NS"],END+pd.Timedelta(minutes=5))[1].empty)
-        w.step(pilot,monitor,fetch,threading.RLock(),END+pd.Timedelta(seconds=20))
-        self.assertEqual(len(calls),1)
-        bar.first=start+30
-        w2=p.PremiumCandleWorker()
-        w2.step(pilot,monitor,fetch,threading.RLock(),END+pd.Timedelta(seconds=10))
-        self.assertTrue(w2.snapshot("5m",["TEST.NS"],END)[1].empty)
+        def fetch(c,target,tf):
+            calls.append((c.ticker,c.strike,target,tf))
+            d=daily_option()
+            if c.ticker=="WEAKOPT.NS":d.iloc[-1]=[10,13,9,10.4,400]
+            return d
+        w=p.PremiumCandleWorker();now=T("2026-12-26 15:00")
+        w.step(pilot,Mock(),list(daily.Symbol),lambda tf:daily if tf=="1d" else None,fetch,threading.RLock(),now)
+        self.assertEqual([a[0] for a in calls],["GOOD.NS","WEAKOPT.NS"])
+        self.assertTrue(all(a[1]==1020 and a[2]==DAY and a[3]=="1d" for a in calls))
+        _,frame,status=w.snapshot("1d",daily.Symbol,now)
+        self.assertEqual(list(frame.columns),p.STOCK_COLUMNS)
+        self.assertEqual(frame.Stock.tolist(),["GOOD"])
+        self.assertEqual(status["anchor_missing"],1)
+        self.assertEqual(status["checked"],2)
+        self.assertEqual(status["cash_candidates"],2)
+        self.assertTrue(w.snapshot("1d",daily.Symbol,T("2026-12-28 16:00"))[1].empty)
 
-    def test_nfo_provider_uses_real_token_and_completed_bars(self):
-        records=[[i.isoformat(),*r] for i,r in sample().iterrows()]
-        # Exercise the exact production functions without contacting the broker
-        # or importing its optional network client in the unit environment.
+    def test_intraday_reference_from_prev_close_and_no_stale(self):
+        now=END+pd.Timedelta(seconds=10);prev=n.previous_close(END.date())
+        daily=cash_frame(prev,[row("TEST.NS",close=1000,session=str(prev.date()))])
+        current=cash_frame(END,[row("TEST.NS",close=1040)])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=END.date(),catalog={"TEST.NS":[contract(),contract(1060,token="2")]})
+        calls=[]
+        def fetch(c,target,tf):calls.append((c.token,target,tf));return sample()
+        w=p.PremiumCandleWorker()
+        w.step(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf=="1d" else current if tf=="5m" else None,fetch,threading.RLock(),now)
+        self.assertEqual(calls,[("1",END,"5m")])
+        self.assertEqual(w.snapshot("5m",["TEST.NS"],now)[1].Stock.tolist(),["TEST"])
+        self.assertTrue(w.snapshot("5m",["TEST.NS"],END+pd.Timedelta(minutes=3))[1].empty)
+
+    def test_budget_and_pending_never_rank_unchecked_contracts(self):
+        names=[f"S{i}.NS" for i in range(11)]
+        daily=cash_frame(DAY,[row(t,prev=1000,prevday="2026-12-23") for t in names])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog={t:[contract(ticker=t,token=str(i+1))] for i,t in enumerate(names)})
+        fetch=Mock(return_value=daily_option());w=p.PremiumCandleWorker()
+        now=T("2026-12-26 15:00")
+        args=(pilot,Mock(),names,lambda tf:daily if tf=="1d" else None,fetch,threading.RLock())
+        w.step(*args,now)
+        self.assertEqual(fetch.call_count,8)
+        _,frame,status=w.snapshot("1d",names,now)
+        self.assertEqual(len(frame),8);self.assertEqual(status["pending"],3)
+        w.step(*args,now+pd.Timedelta(minutes=5))
+        self.assertEqual(fetch.call_count,11)
+        self.assertEqual(len(w.snapshot("1d",names,now+pd.Timedelta(minutes=5))[1]),11)
+
+    def test_nfo_provider_uses_token_and_interval(self):
         tree=ast.parse(Path(__file__).with_name("angel_data.py").read_text())
-        funcs=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in
-               ("fetch_option_reference_candles","_to_frame")]
-        candle=Mock(return_value=records)
-        ns={"pd":pd,"List":List,"Optional":Optional,"IST":ZoneInfo("Asia/Kolkata"),
-            "log":logging.getLogger(__name__),"scanner_engine":scanner_engine,
+        funcs=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in ("fetch_option_reference_candles","_to_frame")]
+        candle=Mock()
+        ns={"pd":pd,"List":List,"Optional":Optional,"IST":ZoneInfo("Asia/Kolkata"),"log":logging.getLogger(__name__),"scanner_engine":scanner_engine,
             "is_enabled":lambda:True,"history_quota_wait":lambda:0,"_candles":candle}
         exec(compile(ast.Module(body=funcs,type_ignores=[]),"angel_data.py","exec"),ns)
-        frame=ns["fetch_option_reference_candles"](contract(),END)
-        self.assertEqual(candle.call_args.args[:3],("NFO","1","FIVE_MINUTE"))
-        self.assertEqual(frame.index[-1],END-pd.Timedelta(minutes=5))
-        self.assertEqual(frame.iloc[-1].Close,13)
-        ns["is_enabled"]=lambda:False
-        candle.reset_mock()
-        self.assertIsNone(ns["fetch_option_reference_candles"](contract(),END))
-        candle.assert_not_called()
+        for tf,d,t,interval in [("5m",sample(),END,"FIVE_MINUTE"),("1d",daily_option(),DAY,"ONE_DAY")]:
+            candle.return_value=[[i.isoformat(),*r] for i,r in d.iterrows()]
+            frame=ns["fetch_option_reference_candles"](contract(),t,tf)
+            self.assertEqual(candle.call_args.args[:3],("NFO","1",interval))
+            self.assertEqual(frame.iloc[-1].Close,13)
+        ns["is_enabled"]=lambda:False;candle.reset_mock()
+        self.assertIsNone(ns["fetch_option_reference_candles"](contract(),END));candle.assert_not_called()
 
 if __name__=="__main__":unittest.main()

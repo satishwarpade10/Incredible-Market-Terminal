@@ -561,8 +561,8 @@ def _fetch_ohlcv_uncached(ticker: str, interval: str, period: str,
         return None
 
 
-def fetch_option_reference_candles(contract, cutoff):
-    """Read-only NFO historical FIVE_MINUTE OHLCV for a verified master token.
+def fetch_option_reference_candles(contract, cutoff, timeframe="5m"):
+    """Read-only NFO historical FIVE_MINUTE or ONE_DAY OHLCV for a verified master token.
 
     No Yahoo/cash fallback or guessed quote; share existing API quota and login.
     """
@@ -573,14 +573,15 @@ def fetch_option_reference_candles(contract, cutoff):
             not str(contract.token).isdigit() or contract.kind not in ("CE","PE") or
             contract.expiry<now.date()):
             return None
-        start=(now.normalize()-pd.Timedelta(days=8)).replace(hour=9,minute=15)
-        raw=_candles("NFO",str(contract.token),"FIVE_MINUTE",
+        daily=timeframe=="1d"
+        start=(now.normalize()-pd.Timedelta(days=45 if daily else 12)).replace(hour=9,minute=15)
+        raw=_candles("NFO",str(contract.token),"ONE_DAY" if daily else "FIVE_MINUTE",
                      start.to_pydatetime(),now.to_pydatetime(),ticker=contract.symbol)
         if not raw:return None
         frame=_to_frame(raw)
         if frame is None:return None
         frame.index=frame.index.tz_convert(IST)
-        return scanner_engine.completed_bars(frame,"5m",now)
+        return scanner_engine.completed_bars(frame,"1d" if daily else "5m",now)
     except Exception:
         log.exception("NFO reference candle lookup failed")
         return None

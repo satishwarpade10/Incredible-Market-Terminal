@@ -1,7 +1,10 @@
-"""Bounded, shared NFO 2%-OTM reference-candle research.
-Uses actual broker historical OHLCV for a fixed option token, not sampled cash
-prices as premium. No orders, subscription expansion, guessed fills or predictions.
-Cash first-trade anchor must be observed at the opening of the selected candle.
+"""Strict underlying + NFO premium candle research.
+
+A completed underlying candle must pass independent directional technical gates.
+Only then query one verified listed reference option: nearest 5% OTM on days
+1–15, nearest 2% OTM on days 16–end, relative to the *previous trading
+session's* completed daily close. Never substitute cash OHLC for NFO OHLCV.
+No orders, institutional identity inference, or guarantee of returns.
 """
 from __future__ import annotations
 import logging
@@ -10,48 +13,56 @@ import time
 import numpy as np
 import pandas as pd
 import nse_calendar as nse
-from forward_momentum import observe
 
 LOG=logging.getLogger("imt.premium_candles")
-MINUTES={"5m":5,"10m":10,"15m":15,"30m":30,"1h":60}
+MINUTES={"5m":5,"10m":10,"15m":15,"30m":30,"1h":60,"4h":240}
+SUPPORTED=(*MINUTES,"1d")
 COLS=["Open","High","Low","Close","Volume"]
-MAX_PER_TF=6
-MAX_PER_5M=8
-MAX_AGE=150 # collect only within 150 seconds after the completed base candle
-DISTANCE=.02
+MAX_PER_5M=8 # shared with the existing conservative provider throttle
+MAX_AGE=150 # intraday results must still be timely
 TOLERANCE=.01
+STOCK_COLUMNS=["Rank","Stock","Direction","Timeframe"]
 
-def reference_contract(contracts,anchor,kind):
-    """Nearest listed OTM strike to +/-2%; reject if outside 1–3%."""
+def distance_for(day):
+    return .05 if day.day<=15 else .02
+
+def reference_contract(contracts,anchor,kind,day):
+    """Nearest available OTM, within 1 percentage point of the desired distance."""
     if not np.isfinite(anchor) or anchor<=0 or kind not in ("CE","PE"):return None
-    direction=1 if kind=="CE" else -1
-    eligible=[c for c in contracts if c.kind==kind and
-              abs(direction*(c.strike/anchor-1)-DISTANCE)<=TOLERANCE+1e-9]
+    distance=distance_for(day);side=1 if kind=="CE" else -1
+    eligible=[c for c in contracts if c.kind==kind and c.expiry>day and
+              abs(side*(c.strike/anchor-1)-distance)<=TOLERANCE+1e-9]
     if not eligible:return None
-    return min(eligible,key=lambda c:(abs(direction*(c.strike/anchor-1)-DISTANCE),c.strike,c.token))
+    return min(eligible,key=lambda c:(abs(side*(c.strike/anchor-1)-distance),c.strike,c.token))
 
 def bucket_start(end,tf):
     window=nse.session(end.date())
     if window is None:return None
     start,close=window
     if not start<end<=close:return None
+    if tf=="1d":return end.normalize()
     width=pd.Timedelta(minutes=MINUTES[tf])
     return start+((end-start-pd.Timedelta(nanoseconds=1))//width)*width
 
-def aggregate(frame,tf,target):
-    """Aggregate NFO 5m bars using the exact NSE grid, never pad missing trades."""
+def _valid(frame,tf,target):
     if frame is None or frame.empty or not set(COLS)<=set(frame):return None
     if not isinstance(frame.index,pd.DatetimeIndex) or frame.index.has_duplicates:return None
     d=frame.loc[:,COLS].apply(pd.to_numeric,errors="coerce").copy().sort_index()
     d.index=d.index.tz_localize(nse.IST) if d.index.tz is None else d.index.tz_convert(nse.IST)
-    start,close=nse.bounds(d.index)
-    ends=nse.candle_ends(d.index,"5m",{"5m":5})
+    if tf=="1d" and d.index.normalize().has_duplicates:return None
+    ends=nse.candle_ends(d.index,tf,MINUTES)
     a=d.to_numpy(float);o,h,l,c,v=a.T
-    valid=(ends.notna() & (ends<=target) & np.isfinite(a).all(axis=1) &
-           (l>0)&(v>0)&(h>=np.maximum(o,c))&(l<=np.minimum(o,c)))
-    d=d.loc[valid];start=start[valid];close=close[valid]
-    if d.empty:return None
-    if tf=="5m":return d
+    good=(ends.notna() & (ends<=target) & np.isfinite(a).all(axis=1) & (l>0)&
+          (v>0)&(h>=np.maximum(o,c))&(l<=np.minimum(o,c)))
+    d=d.loc[good]
+    return None if d.empty else d
+
+def aggregate(frame,tf,target):
+    """Actual NFO 5m constituent bars or actual broker daily bars; no padding."""
+    source="1d" if tf=="1d" else "5m"
+    d=_valid(frame,source,target)
+    if d is None or tf in ("5m","1d"):return d
+    start,_=nse.bounds(d.index)
     width=pd.Timedelta(minutes=MINUTES[tf])
     bidx=start+((d.index-start)//width)*width
     out=d.groupby(bidx,sort=True).agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"})
@@ -59,181 +70,253 @@ def aggregate(frame,tf,target):
     _,session_end=nse.bounds(out.index);nominal=out.index+width
     end=nominal.where(nominal<=session_end,session_end)
     required=np.ceil((end-out.index)/pd.Timedelta(minutes=5))
-    # Grid-valid unique base bars plus full count proves no internal gap.
     return out.loc[(counts.to_numpy()==required)&(end<=target)]
 
-def observation(frame,contract,anchor,tf,target):
-    """Rank the actual premium candle; a weak candle is factual, not qualified."""
-    d=aggregate(frame,tf,target)
-    start=bucket_start(target,tf)
-    if d is None or d.empty or start is None or d.index[-1]!=start:return None
-    r=d.iloc[-1];o,h,l,c,v=map(float,r);move=(c/o-1)*100
-    span=h-l
-    body=(c-o)/span if span>0 else 0
-    edge=(c-l)/span if span>0 else 0
-    past=d.iloc[:-1];prior=past.tail(20)
-    baseline=float(np.median((prior.High-prior.Low)/prior.Open*100)) if len(prior)>=12 else None
-    # Exact same-slot RVOL needs at least 3 earlier sessions. Missing stays unknown.
-    same=past.loc[(past.index.hour==start.hour)&(past.index.minute==start.minute)&(past.index.normalize()<start.normalize())].tail(10)
-    rvol=float(v/same.Volume.median()) if len(same)>=3 and same.Volume.median()>0 else None
-    breakout=bool(len(past)>=3 and c>past.High.tail(3).max())
-    expansion=((h-l)/o*100)/baseline if baseline and baseline>0 else None
-    clip=lambda x:float(np.clip(x,0,1))
-    # Score structure/range/volume within the premium's own volatility regime.
-    # Same 55/45 blend principle as cash ForwardMomentum; not cash % thresholds.
-    structural=30*clip(body)+20*clip(edge)+15*clip(move/max(baseline or 1,1e-6))
-    if expansion is not None:structural+=15*clip((expansion-.7)/1.3)
-    structural+=10*clip((rvol-.7)/1.3) if rvol is not None else 0
-    structural+=10 if breakout else 0
-    fwd=observe(d,tf,1)
-    forward=fwd.get("ForwardEvidenceScore") if fwd else None
-    score=.55*structural+.45*forward if forward is not None else structural
-    solid=bool(move>0 and body>=.65 and edge>=.75)
-    # Preserve time-window constraints for intraday follow-through.
-    window=nse.session(target.date())
-    needed=pd.Timedelta(minutes=20 if tf in ("5m","10m") else (30 if tf in ("15m","30m") else 60))
-    horizon_ok=bool(window and target+needed<=window[1])
-    return {"Stock":contract.ticker.removesuffix(".NS"),"Option":contract.symbol,"Expiry":str(contract.expiry),
-            "Strike (₹)":contract.strike,"Reference cash (₹)":round(anchor,2),
-            "OTM distance (%)":round(abs(contract.strike/anchor-1)*100,2),
-            "Open (₹)":o,"High (₹)":h,"Low (₹)":l,"Close (₹)":c,"Premium move (%)":round(move,3),
-            "Volume":int(v),"Candle close (IST)":target.strftime("%d-%b-%Y %H:%M IST"),
-            "_score":round(score,2),"_solid":solid,"_horizon":horizon_ok,
-            "_token":contract.token,"_ticker":contract.ticker,"_tf":tf,
-            "_expiry":str(contract.expiry),"_body":body,"_rvol":rvol}
+def _exact(d,tf,target):
+    return d is not None and not d.empty and nse.candle_ends(d.index[-1:],tf,MINUTES)[0]==target
 
-STOCK_COLUMNS=["Rank","Stock","Direction","Timeframe","Observation"]
+def _slot_history(d,tf):
+    past=d.iloc[:-1];t=d.index[-1]
+    if tf=="1d":return past.tail(20)
+    return past.loc[(past.index.hour==t.hour)&(past.index.minute==t.minute)&
+                    (past.index.normalize()<t.normalize())].tail(20)
+
+def cash_observation(frame,tf,target,sector=None):
+    """Return close/anchor even if cash technicals fail; only strong rows qualify.
+    Indicators are research thresholds, not assertions of fund order flow.
+    """
+    d=_valid(frame,tf,target)
+    if not _exact(d,tf,target):return None
+    o,h,l,c,v=map(float,d.iloc[-1]);span=h-l
+    out={"Close":c,"PreviousClose":None,"PreviousSession":None,"CashOK":False,
+         "Direction":None,"CashScore":None,"TechnicalData":False}
+    if tf=="1d":
+        prior=nse.previous_close(target.date())
+        if len(d)>1 and nse.candle_ends(d.index[-2:-1],"1d",MINUTES)[0]==prior:
+            out.update(PreviousClose=float(d.Close.iloc[-2]),PreviousSession=str(prior.date()))
+    if len(d)<(34 if tf=="4h" else 50):return out
+    slot=_slot_history(d,tf)
+    if len(slot)<(20 if tf=="1d" else 5):return out
+    try:
+        if int(sector["peers"])<3 or not all(np.isfinite(float(sector[k])) for k in ("stock_bar","sec_bar","br_bar")):return out
+    except (KeyError,TypeError,ValueError):return out
+    out["TechnicalData"]=True
+    if span<=0 or c==o:return out
+    side=1 if c>o else -1
+    body=abs(c-o)/span;edge=(c-l)/span if side==1 else (h-c)/span
+    if body<.65 or edge<.78:return out
+    cl=d.Close;high=d.High;low=d.Low;previous=cl.shift()
+    smooth=lambda x,n:x.ewm(alpha=1/n,adjust=False,min_periods=n).mean()
+    atr=smooth(pd.concat([high-low,(high-previous).abs(),(low-previous).abs()],axis=1).max(axis=1),14)
+    base=float(atr.iloc[-2])
+    if not np.isfinite(base) or base<=0 or not 1.05<=span/base<=3.5:return out
+    gain=cl.diff().clip(lower=0);loss=(-cl.diff()).clip(lower=0)
+    av_up=smooth(gain,14);av_dn=smooth(loss,14)
+    rsi=100-100/(1+av_up/av_dn)
+    rs=float(rsi.iloc[-1])
+    if not (52<=rs<=78 if side==1 else 22<=rs<=48):return out
+    fast=cl.ewm(span=20,adjust=False).mean()
+    slow=cl.ewm(span=34 if tf=="4h" else 50,adjust=False).mean()
+    if not (side*(c-fast.iloc[-1])>0 and side*(fast.iloc[-1]-slow.iloc[-1])>0 and
+            side*(fast.iloc[-1]-fast.iloc[-3])>0):return out
+    macd=cl.ewm(span=12,adjust=False).mean()-cl.ewm(span=26,adjust=False).mean()
+    hist=macd-macd.ewm(span=9,adjust=False).mean()
+    if not (side*hist.iloc[-1]>0 and side*(hist.iloc[-1]-hist.iloc[-2])>=0):return out
+    up=high.diff();down=-low.diff()
+    plus=100*smooth(up.where((up>down)&(up>0),0),14)/atr
+    minus=100*smooth(down.where((down>up)&(down>0),0),14)/atr
+    adx=smooth(100*(plus-minus).abs()/(plus+minus).replace(0,np.nan),14)
+    ax=float(adx.iloc[-1])
+    if not np.isfinite(ax) or ax<18 or side*(plus.iloc[-1]-minus.iloc[-1])<=0:return out
+    past=d.iloc[:-1];level=float(past.High.tail(3).max() if side==1 else past.Low.tail(3).min())
+    if side*(c-level)<=0:return out
+    hist_slot=_slot_history(d,tf)
+    if len(hist_slot)<(20 if tf=="1d" else 5):return out
+    rvol=v/float(hist_slot.Volume.median())
+    tv=((h+l+c)/3)*v
+    bv=float((((hist_slot.High+hist_slot.Low+hist_slot.Close)/3)*hist_slot.Volume).median())
+    relative_value=tv/bv if bv>0 else 0
+    # Representative notional (not exchange turnover), same-slot volume.
+    if rvol<1.15 or relative_value<1.15 or tv< (1e7 if tf=="1d" else 1e6*MINUTES[tf]):return out
+    if tf!="1d":
+        start,close=nse.session(target.date())
+        today=d.loc[d.index.normalize()==start.normalize()]
+        if not today.index.equals(pd.date_range(start,today.index[-1],freq=f"{MINUTES[tf]}min")):return out
+        vw=float((((today.High+today.Low+today.Close)/3)*today.Volume).sum()/today.Volume.sum())
+        if side*(c-vw)<=0:return out
+    # No invented sector strength. Require at least three other verified peers.
+    try:
+        rel=side*(float(sector["stock_bar"])-float(sector["sec_bar"]))
+        br=float(sector["br_bar"]); aligned=br if side==1 else 1-br
+        if int(sector["peers"])<3 or not np.isfinite(rel) or not np.isfinite(aligned) or rel<=0 or aligned<.5:return out
+    except (KeyError,TypeError,ValueError):return out
+    clip=lambda x:float(np.clip(x,0,1))
+    score=25*body+15*edge+15*clip(rvol/2)+15*clip(span/base/2)+10*clip(ax/40)+10*clip(rel/.5)+10*aligned
+    out.update(CashOK=True,Direction="LONG" if side==1 else "SHORT",CashScore=round(score,2))
+    return out
+
+def observation(frame,contract,anchor,tf,target):
+    """Strict positive premium impulse on the exact completed option candle."""
+    d=aggregate(frame,tf,target)
+    if not _exact(d,tf,target):return None
+    o,h,l,c,v=map(float,d.iloc[-1]);span=h-l
+    if span<=0 or c<=o or (c-o)/span<.70 or (c-l)/span<.80:return None
+    past=d.iloc[:-1];slot=_slot_history(d,tf)
+    if len(past)<8 or len(slot)<(8 if tf=="1d" else 3):return None
+    baseline=float(((past.High-past.Low)/past.Open).tail(12).median())
+    if not np.isfinite(baseline) or baseline<=0:return None
+    expansion=(span/o)/baseline
+    rvol=v/float(slot.Volume.median())
+    if not 1.15<=expansion<=5 or rvol<1.15 or c<=past.High.tail(3).max():return None
+    # Positive premium volume is observed; spread/depth and OI are not inferred.
+    clip=lambda x:float(np.clip(x,0,1))
+    premium=35*(c-o)/span+20*(c-l)/span+20*clip(rvol/2.5)+15*clip(expansion/2.5)+10*clip((c/o-1)/baseline)
+    return {"Stock":contract.ticker.removesuffix(".NS"),"Direction":"LONG" if contract.kind=="CE" else "SHORT",
+            "Timeframe":tf,"_ticker":contract.ticker,"_score":round(premium,2),
+            "_token":contract.token,"_anchor":anchor,"_strike":contract.strike,
+            "_distance":distance_for(target.date()),"_premium_move":(c/o-1)*100}
 
 def rank_view(rows):
-    """Show one stock only, never the underlying NFO strike or model score."""
-    if not rows:return pd.DataFrame(columns=STOCK_COLUMNS)
-    ordered=sorted(rows,key=lambda r:(not (r["_solid"] and r["_horizon"]),-r["_score"],
-                                       -r["Premium move (%)"],r["Option"]))
+    ordered=sorted(rows,key=lambda r:(-r["_score"],-r["_premium_move"],r["Stock"]))
     output=[];seen=set()
     for r in ordered:
         if r["Stock"] in seen:continue
         seen.add(r["Stock"])
-        output.append({"Rank":len(output)+1,"Stock":r["Stock"],
-                       "Direction":"LONG" if r["Option"].endswith("CE") else "SHORT",
-                       "Timeframe":r["_tf"],
-                       "Observation":"Momentum" if r["_solid"] and r["_horizon"] else "Review only"})
+        output.append({"Rank":len(output)+1,"Stock":r["Stock"],"Direction":r["Direction"],"Timeframe":r["Timeframe"]})
     return pd.DataFrame(output,columns=STOCK_COLUMNS)
 
+def prior_close(daily,ticker,target):
+    """Exact preceding NSE session, from verified daily data (never LTP)."""
+    if daily is None or daily.empty:return None
+    prior=nse.previous_close(target.date()).date()
+    rows=daily.loc[daily.Symbol==ticker]
+    if len(rows)!=1:return None
+    r=rows.iloc[0]
+    try:
+        if str(r.Session)==str(prior):value=float(r.Close)
+        elif str(r.Session)==str(target.date()) and str(r.PreviousSession)==str(prior):value=float(r.PreviousClose)
+        else:return None
+        return value if np.isfinite(value) and value>0 else None
+    except (ValueError,TypeError,AttributeError):return None
+
+def _timely(tf,target,now):
+    if tf=="1d":return now>=target+nse.PUBLICATION_DELAY
+    if not nse.is_market_open(now):return False
+    window=nse.session(target.date())
+    needed=pd.Timedelta(minutes=20 if tf in ("5m","10m") else (30 if tf in ("15m","30m") else 60))
+    return bool(window and target.date()==now.date() and 0<=(now-target).total_seconds()<=MAX_AGE and now+needed<=window[1])
+
 class PremiumCandleWorker:
-    """One global shared worker; at most 8 NFO calls per 5m, never per viewer."""
+    """Shared, rate-limited verification queue, ranked only after both gates pass."""
     def __init__(self):
-        self.lock=threading.RLock();self.thread=None;self.anchors={};self.views={};self.want={}
-        self.attempted=set();self.base=None;self.calls=0;self.last_error=""
+        self.lock=threading.RLock();self.thread=None;self.views={};self.want={}
+        self.base=None;self.calls=0;self.catalog={};self.catalog_day=None;self.last_load=0
     def request(self,tf):
-        if tf in MINUTES:
+        if tf in SUPPORTED:
             with self.lock:self.want[tf]=time.monotonic()
-    def _anchors(self,monitor,now):
-        # Use only a verified sampled underlying opening trade, not a later LTP.
-        current=nse.session(now.date())
-        if current is None:return
-        start,close=current
-        if not start<=now<close:return
-        now_s=now.timestamp()
-        stamps=set()
-        for tf,mins in MINUTES.items():
-            width=pd.Timedelta(minutes=mins)
-            opening=start+((now-start)//width)*width
-            stamps.add(int(opening.timestamp()))
-            prior=opening-width
-            if prior>=start:stamps.add(int(prior.timestamp()))
-        with monitor.lock:
-            new={}
-            for ticker,state in monitor.states.items():
-                if ticker not in monitor.allowed:continue
-                for b in state.bars:
-                    if b.start in stamps and b.covered and 0<=b.first-b.start<=10 and b.first<=now_s and b.o>0:
-                        new[(b.start,ticker)]=float(b.o)
+    def _catalog(self,pilot,loader,allowed,day,now):
+        with pilot.lock:
+            if pilot.day==day and pilot.catalog:return dict(pilot.catalog)
+        if self.catalog_day==day and self.catalog:return self.catalog
+        if self.last_load and time.monotonic()-self.last_load<600:return {}
+        self.last_load=time.monotonic()
+        try:
+            catalog=loader(set(allowed),day)
+            if catalog:self.catalog=catalog;self.catalog_day=day
+        except Exception:LOG.exception("Strict premium instrument master unavailable")
+        return self.catalog if self.catalog_day==day else {}
+    def step(self,pilot,loader,allowed,read_cash,fetch,scan_lock,now=None):
+        now=nse.as_ist(now);base=now.floor("5min")
+        if self.base!=base:self.base=base;self.calls=0
         with self.lock:
-            self.anchors.update({k:v for k,v in new.items() if k not in self.anchors})
-            self.anchors={k:v for k,v in self.anchors.items() if 0<=now_s-k[0]<=7200}
-    def _candidates(self,pilot,monitor,tf,target,now):
-        start=bucket_start(target,tf)
-        if start is None:return []
-        seeds,events=monitor.option_inputs(now.timestamp())
-        with pilot.lock:catalog=dict(pilot.catalog) if pilot.day==now.date() else {}
-        with self.lock:anchors=dict(self.anchors)
-        # Highest-priority early cash events, then the most active warmed cash
-        # symbols. Reference contracts are not the execution contracts of PILOT.
-        direction=[]
-        for e in events:
-            if e.get("stage")=="Fresh":
-                direction.append((e["ticker"],"CE" if e["side"]==1 else "PE"))
-        for ticker,_ in seeds:
-            direction.extend(((ticker,"CE"),(ticker,"PE")))
-        out=[];seen=set()
-        for ticker,kind in dict.fromkeys(direction):
-            anchor=anchors.get((int(start.timestamp()),ticker))
-            if anchor is None:continue
-            c=reference_contract(catalog.get(ticker,()),anchor,kind)
-            if c is None or c.token in seen:continue
-            seen.add(c.token);out.append((c,anchor))
-            if len(out)>=MAX_PER_TF:break
-        return out
-    def step(self,pilot,monitor,fetch,scan_lock,now=None):
-        now=nse.as_ist(now)
-        if not nse.is_market_open(now):return
-        self._anchors(monitor,now)
-        base=nse.expected_end("5m",now,MINUTES)
-        if base is None or base.date()!=now.date() or (now-base).total_seconds()>MAX_AGE:return
-        with self.lock:
-            if self.base!=base:self.base=base;self.calls=0;self.attempted.clear()
-            requests=sorted((k for k,v in self.want.items() if time.monotonic()-v<1200),
-                            key=lambda k:-self.want[k])
-        tfs=list(dict.fromkeys([*requests,"5m"]))
-        for tf in tfs:
+            requests=sorted((k for k,v in self.want.items() if time.monotonic()-v<1200),key=lambda k:-self.want[k])
+        daily=read_cash("1d")
+        # Current 5m first; requests then daily. Outside market only daily.
+        for tf in dict.fromkeys(["5m",*requests,"1d"]):
             target=nse.expected_end(tf,now,MINUTES)
-            if target is None or target.date()!=now.date():continue
-            # Prior boundaries can be prepared on first viewer request; no
-            # stale relabeling. Budget counts attempted token queries.
-            candidates=self._candidates(pilot,monitor,tf,target,now)
+            if target is None or not _timely(tf,target,now):continue
+            cash=daily if tf=="1d" else read_cash(tf)
+            if cash is None or str(cash.attrs.get("imt_scheduler_boundary"))!=str(target):continue
+            candidates=[];anchor_missing=0
+            for _,r in cash.iterrows():
+                if r.get("CashOK") is not True and r.get("CashOK")!=True:continue
+                anchor=prior_close(daily,r.Symbol,target)
+                if anchor is None:
+                    anchor_missing+=1;continue
+                if abs(float(r.Close)/anchor-1)>.07:continue
+                # Require net stock movement in the same direction as its cash candle.
+                if (1 if r.Direction=="LONG" else -1)*(float(r.Close)-anchor)<=0:continue
+                candidates.append((r.Symbol,r.Direction,float(r.CashScore),anchor))
+            candidates.sort(key=lambda x:(-x[2],x[0]))
             with self.lock:
                 old=self.views.get(tf)
-                if old is None or old[0]!=target:self.views[tf]=(target,{})
-                cached=self.views[tf][1]
-            for c,anchor in candidates:
-                key=(tf,target,c.token)
+                if old is None or old["target"]!=target:
+                    old={"target":target,"rows":{},"checked":{},"pending":0,"qualified":set(),"coverage":0,"identity":{}}
+                    self.views[tf]=old
+                identity={t:(direction,anchor) for t,direction,score,anchor in candidates}
+                for t in set(old["identity"])|set(identity):
+                    if old["identity"].get(t)!=identity.get(t):
+                        old["checked"].pop(t,None);old["rows"].pop(t,None);old.get("miss",{}).pop(t,None)
+                old["identity"]=identity
+                old["anchor_missing"]=anchor_missing
+                old["qualified"]={x[0] for x in candidates}
+                # Do not retain a result for an underlying row that lost verified eligibility.
+                old["rows"]={k:v for k,v in old["rows"].items() if k in old["qualified"]}
+                old["coverage"]=int(len(cash))
+                old["technical_covered"]=int(cash.TechnicalData.eq(True).sum()) if "TechnicalData" in cash else 0
+                old["pending"]=len(old["qualified"]-set(old["checked"]))
+            if not candidates:continue
+            catalog=self._catalog(pilot,loader,allowed,target.date(),now)
+            if not catalog:continue
+            for ticker,direction,cs,anchor in candidates:
+                if self.calls>=MAX_PER_5M:return
                 with self.lock:
-                    if self.calls>=MAX_PER_5M:return
-                    if len(cached)>=MAX_PER_TF:break
-                    if c.token in cached or key in self.attempted:continue
-                # Do not queue behind or block a heavy stock scan. Retry when
-                # free, sharing the existing Angel quota and cooldown.
+                    if ticker in old["checked"] or old.get("miss",{}).get(ticker,(None,0))[0]==base:continue
+                c=reference_contract(catalog.get(ticker,()),anchor,"CE" if direction=="LONG" else "PE",target.date())
+                if c is None or c.expiry<now.date():
+                    with self.lock:old["checked"][ticker]="unavailable"
+                    continue
                 if not scan_lock.acquire(blocking=False):return
                 try:
-                    with self.lock:
-                        self.calls+=1;self.attempted.add(key)
-                    frame=fetch(c,target)
+                    self.calls+=1
+                    data=fetch(c,target,tf)
                 except Exception:
-                    LOG.exception("NFO reference history failed");frame=None
+                    LOG.exception("NFO reference lookup failed");data=None
                 finally:scan_lock.release()
-                row=observation(frame,c,anchor,tf,target)
-                if row is not None:
-                    with self.lock:
-                        old=self.views.get(tf)
-                        if old and old[0]==target:old[1][c.token]=row
-                # Stop once this request would run into next boundary in live loop.
-                if self.thread and self.thread.is_alive() and nse.expected_end("5m",nse.as_ist(),MINUTES)!=base:return
+                row=observation(data,c,anchor,tf,target)
+                with self.lock:
+                    # A valid but weak candle must not be called missing.
+                    agg=aggregate(data,tf,target)
+                    if not _exact(agg,tf,target) or len(agg)<9 or len(_slot_history(agg,tf))<(8 if tf=="1d" else 3):
+                        # No stale substitute; retry a transient miss once on a later 5m bucket.
+                        attempts=old.setdefault("miss",{});last,count=attempts.get(ticker,(None,0))
+                        if last!=base:attempts[ticker]=(base,count+1)
+                        if attempts[ticker][1]>=2:old["checked"][ticker]="unavailable"
+                    else:
+                        old["checked"][ticker]="qualified" if row else "weak"
+                        if row:
+                            row["_score"]=round(.65*row["_score"]+.35*cs,2)
+                            old["rows"][ticker]=row
+                    old["pending"]=len(old["qualified"]-set(old["checked"]))
+                if self.thread and self.thread.is_alive() and tf!="1d" and not _timely(tf,target,nse.as_ist()):break
     def snapshot(self,tf,tickers,now=None):
-        now=nse.as_ist(now);target=nse.expected_end(tf,now,MINUTES)
+        now=nse.as_ist(now);target=nse.expected_end(tf,now,MINUTES);allowed=set(tickers)
         with self.lock:
-            hit=self.views.get(tf)
-            if not hit or hit[0]!=target:return target,rank_view([])
-            # Never present another boundary's values under this candle.
-            values=[dict(x) for x in hit[1].values() if x["_ticker"] in set(tickers)]
-        return target,rank_view(values)
-    def start(self,pilot,monitor,fetch,scan_lock,connected=lambda:True):
+            v=self.views.get(tf)
+            if not v or v["target"]!=target or (tf!="1d" and not _timely(tf,target,now)):
+                return target,rank_view([]),None
+            values=[dict(r) for k,r in v["rows"].items() if k in allowed]
+            status={"cash_covered":v["coverage"],"technical_covered":v["technical_covered"],"cash_candidates":len(v["qualified"]),
+                    "checked":len(v["qualified"]&set(v["checked"])),"unavailable":sum(1 for k,s in v["checked"].items() if k in v["qualified"] and s=="unavailable"),
+                    "pending":len(v["qualified"]-set(v["checked"])),"anchor_missing":v["anchor_missing"]}
+        return target,rank_view(values),status
+    def start(self,pilot,loader,allowed,read_cash,fetch,scan_lock):
         if self.thread and self.thread.is_alive():return
         def run():
             while True:
-                try:
-                    if connected():self.step(pilot,monitor,fetch,scan_lock)
-                except Exception:LOG.exception("Premium candle worker failed; cash scanner unaffected")
+                try:self.step(pilot,loader,allowed,read_cash,fetch,scan_lock)
+                except Exception:LOG.exception("Strict premium worker failed; cash rankings unaffected")
                 time.sleep(5)
-        self.thread=threading.Thread(target=run,daemon=True,name="imt-nfo-premium-candles");self.thread.start()
+        self.thread=threading.Thread(target=run,daemon=True,name="imt-nfo-strict-candles");self.thread.start()
 
 PREMIUM_CANDLES=PremiumCandleWorker()

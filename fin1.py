@@ -3460,6 +3460,36 @@ def run_scheduled_market_rank(tickers, timeframe, cutoff):
     return result
 
 
+def run_scheduled_strict_premium_cash(tickers,timeframe,cutoff):
+    """Private strict cash screen. All eligible symbols use the same cutoff.
+    Retain factual daily closes for the next session's contract reference.
+    """
+    from premium_candle_rank import cash_observation
+    symbols=tuple(dict.fromkeys(tickers))
+    target=scanner_engine.expected_completed_end(timeframe,cutoff)
+    frames=_fetch_paid_timeframe(list(symbols),timeframe,completed_as_of=cutoff,recover_stale=False)
+    stale=set()
+    for ticker, frame in frames.items():
+        if frame is None or frame.empty or target is None or scanner_engine.candle_end_times(frame.index[-1:],timeframe)[0]!=target:
+            stale.add(ticker)
+    sector=scanner_engine.sector_context_map(frames,timeframe,cutoff,SECTOR_BY_SYMBOL,skip=stale)
+    rows=[];missing=[]
+    for ticker in symbols:
+        frame=frames.pop(ticker,None)
+        try:
+            row=cash_observation(frame,timeframe,target,sector.get(ticker)) if target is not None else None
+        except Exception:
+            logging.getLogger("imt.market_data").exception("Strict cash evidence unavailable for %s",ticker)
+            row=None
+        if row is None:
+            missing.append(ticker)
+        else:
+            rows.append(dict(Symbol=ticker,Session=str(target.date()),**row))
+    result=pd.DataFrame(rows,columns=["Symbol","Session","Close","PreviousClose","PreviousSession","CashOK","Direction","CashScore","TechnicalData"])
+    result.attrs.update(imt_universe_size=len(symbols),imt_missing_or_stale=missing,imt_full_fresh_universe=not missing)
+    return result
+
+
 def _show_market_rank_pending(current):
     target = _scan_candle_label(current.get("target"))
     phase = current.get("phase", "queued")
@@ -3485,8 +3515,8 @@ def _render_ranked_fno_market():
     tf=st.selectbox("Timeframe",timeframes,index=0 if mode=="Intraday" else 3,key=f"ranked_fno_tf_{mode}")
     tickers=tuple(DEFAULT_FNO_TICKERS)
     service=get_service()
-    st.markdown(f"#### Ranked F&O Stocks · {tf}")
-    st.caption("All available F&O scanner stocks · ranked by observed completed-candle movement (absolute percentage). Green = rising, red = falling.")
+    st.markdown(f"#### F&O Market Movement · {tf}")
+    st.caption("All available F&O stocks by observed completed-candle movement. This is the market-data list, not a momentum shortlist. Green = rising, red = falling.")
     refresh=st.button("Refresh ranking",key="ranked_fno_refresh",width="stretch")
     if service is None:
         st.info("Automatic market ranking is temporarily unavailable.")
@@ -4238,10 +4268,24 @@ def _render_institutional_shadow(df):
 
 
 def _render_premium_reference_ranking(tickers, timeframe):
-    """Stock-only ranks from real fixed 2%-OTM premium candles, verified research access."""
-    from premium_candle_rank import PREMIUM_CANDLES, MINUTES
-    if timeframe not in MINUTES or not _verified_live_research("fno_index"):
+    """Default strict F&O research shortlist; no contract, score or internals."""
+    from premium_candle_rank import PREMIUM_CANDLES, SUPPORTED
+    from market_data_service import get_service,strict_premium_cash_job
+    if not _verified_live_research("fno_index"):
         return
+    if timeframe not in SUPPORTED:
+        st.info("Premium-confirmed research is available through daily candles. Weekly/monthly cash research is separate; no contract-roll candle is invented.")
+        return
+    service=get_service()
+    st.markdown(f"#### Momentum Stock Shortlist · {timeframe}")
+    if service is None:
+        st.info("Verified momentum screening is temporarily unavailable.")
+        return
+    jobs=[strict_premium_cash_job(DEFAULT_FNO_TICKERS,tf) for tf in dict.fromkeys(("1d",timeframe))]
+    selected=tuple(j.key for j in jobs)
+    changed=st.session_state.get("strict_premium_selection")!=selected
+    st.session_state["strict_premium_selection"]=selected
+    service.request(jobs,priority=changed)
     PREMIUM_CANDLES.request(timeframe)
     @st.fragment(run_every=5.0)
     def premium_rank():
@@ -4249,14 +4293,26 @@ def _render_premium_reference_ranking(tickers, timeframe):
             st.rerun()
             return
         PREMIUM_CANDLES.request(timeframe)
-        target, frame = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
-        st.markdown(f"#### Premium Momentum Stock Ranking · {timeframe}")
-        st.caption(f"Completed reference candle: {_scan_candle_label(target)} · verified option history only · limited contract coverage.")
+        target, frame, status = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
+        st.caption(f"Completed candle: {_scan_candle_label(target)} · verified cash and premium observations only.")
+        if status is None:
+            st.info("No timely verified premium shortlist available yet. Older or cash-only stocks are not substituted.")
+            return
+        st.caption(f"Technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
         if frame.empty:
-            st.info("No verified premium-candle ranking available for this timeframe yet. Cash rankings remain separate below.")
+            if status["anchor_missing"]:
+                st.info("Previous-session close unavailable for some candidates; no unverified stock is ranked.")
+            elif status["pending"]:
+                st.info("Checking premium confirmations…")
+            elif status["unavailable"]:
+                st.info("No verified qualifying stock; some premium candles are unavailable.")
+            else:
+                st.info("No verified stock qualifies for this candle.")
             return
         st.dataframe(frame,hide_index=True,width="stretch")
-        st.caption("Momentum observations, not guaranteed moves or option trades. Review-only rows are not fresh momentum candidates. Cash rankings remain separate below.")
+        if status["pending"]:
+            st.caption("Partial premium coverage; additional verified contracts may change the ranks.")
+        st.caption("Research observations, not guaranteed price movement or trading advice.")
     premium_rank()
 
 
@@ -4297,8 +4353,9 @@ def _private_render_paid_fno_and_index_tab() -> None:
         fno_count = len(DEFAULT_FNO_TICKERS)
         lookback = 10
     _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS[:fno_count]), tf_choice)
-    if scan_mode == "Intraday" and tf_choice == "5m":
-        _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
+    if admin and scan_mode == "Intraday" and tf_choice == "5m":
+        with st.expander("Separate legacy first-candle research", expanded=False):
+            _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
     if scan_mode=="Intraday" and tf_choice not in {"5m","10m","15m","30m"}:
         st.info("Intraday mode is designed for 5m, 10m, 15m and 30m.")
     if scan_mode=="Positional" and tf_choice in {"5m","10m","15m"}:
@@ -4400,7 +4457,10 @@ def _private_render_paid_fno_and_index_tab() -> None:
     else:
         st.info("No matching index patterns in the available results." if admin else "No matching indices in the available results.")
     mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
-    st.markdown(f"#### {mode_label} F&O Stock Pattern Results · {active_tf}" if admin else f"#### Completed-candle Stock Shortlist · {active_tf}")
+    from premium_candle_rank import SUPPORTED as PREMIUM_TFS
+    if not admin and active_tf in PREMIUM_TFS:
+        return  # strict premium-confirmed stock list above is the only shortlist
+    st.markdown(f"#### Separate underlying-only research · {active_tf}" if admin else f"#### Underlying-only research · {active_tf}")
     if admin:
         with st.expander("About precision ranking"):
             st.caption("Ranking uses technical, sector-relative, scanned-universe sector breadth, news and available option-chain evidence. Breadth covers the scanned universe only. Missing data is marked unavailable; the score is not a profit probability.")
