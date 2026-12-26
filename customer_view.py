@@ -319,3 +319,29 @@ def option_cards_html(view,*,dark=False):
         if isinstance(r.get("Quote time (IST)"),str):footer+=f' · Quote {esc(r["Quote time (IST)"])} IST'
         cards.append(f'<article class="imt-option-card"><div class="imt-option-line"><span class="imt-option-name">{esc(name)}</span><strong style="color:{color}">{esc(direction)} · {esc(stage)}</strong></div><div class="imt-option-sub">{esc(r["Contract"])} · Expiry {esc(r["Expiry"])}</div>{values}<div class="imt-option-sub">Observed {esc(r["Observed at (IST)"])} · Confirmed {esc(r["Confirmed at (IST)"])} IST</div><div class="imt-option-sub imt-option-footer">{footer}</div></article>')
     return css+'<div class="imt-option-grid">'+''.join(cards)+'</div>'
+
+
+MARKET_RANK_COLUMNS=("Rank","Stock","Close (₹)","Candle move (%)","Candle move (pts)","Candle end (IST)","Data status")
+def project_market_ranking(frame,*,boundary,latest=True):
+    """Descriptive rank of ALL available securities by absolute completed-candle move.
+    Do not use model-selected rows, strategy scores, or mix candle timestamps.
+    """
+    try:
+        b=pd.Timestamp(boundary)
+        if b.tzinfo is None:raise ValueError("naive boundary")
+        expected=b.tz_convert("Asia/Kolkata").strftime("%d-%b-%Y %H:%M IST")
+    except (ValueError,TypeError,OverflowError,AttributeError):
+        return pd.DataFrame(columns=MARKET_RANK_COLUMNS)
+    rows=[];seen=set()
+    if frame is not None:
+        for _,r in frame.iterrows():
+            sym=_symbol(r.get("Symbol"))
+            if sym=="Unavailable" or sym in seen or r.get("Data status")!="Latest completed candle" or _time(r.get("Candle end (IST)"))!=expected:continue
+            op=_number(r.get("Open"));cl=_number(r.get("Close"))
+            if not op or not cl or op<=0 or cl<=0:continue
+            pct=(cl/op-1)*100
+            if not math.isfinite(pct):continue
+            seen.add(sym)
+            rows.append((sym,cl,pct,cl-op,expected,"Latest available" if latest else "Delayed / older data"))
+    rows.sort(key=lambda r:(-abs(r[2]),r[0]))
+    return pd.DataFrame([(n,*r[:2],round(r[2],4),round(r[3],2),*r[4:]) for n,r in enumerate(rows,1)],columns=MARKET_RANK_COLUMNS)

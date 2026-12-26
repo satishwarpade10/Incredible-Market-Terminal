@@ -3336,17 +3336,98 @@ def render_objective_analytics(key, universe, default_timeframe="1d", historical
                 st.download_button("Download historical OHLCV CSV", history.to_csv().encode("utf-8"), file_name=f"{chart_symbol}_{tf}_history.csv", mime="text/csv", key=f"{key}_history_csv")
     show_data()
 
+def run_scheduled_market_rank(tickers, timeframe, cutoff):
+    """Same completed NSE candle and official final-session close as the scanner.
+    Factual OHLC only, no detector output. Called by the shared worker.
+    """
+    symbols=tuple(dict.fromkeys(tickers))
+    target=scanner_engine.expected_completed_end(timeframe,cutoff)
+    frames=_fetch_paid_timeframe(list(symbols),timeframe,completed_as_of=cutoff,recover_stale=False)
+    final=_final_display_target(target,timeframe)
+    closes=_final_display_daily_closes(symbols,target,cutoff) if final else {}
+    rows=[];missing=[]
+    for ticker in symbols:
+        frame=frames.pop(ticker,None)
+        row={"Symbol":ticker,"Timeframe":timeframe,"Candle end (IST)":"Unavailable","Data status":"Unavailable","Open":None,"Close":None}
+        if frame is not None and not frame.empty and target is not None:
+            # Apply exactly the same boundary, aligned candle start and final
+            # daily-close convention as the existing selected-candle display.
+            move=_selected_candle_move(frame,timeframe,cutoff,daily_close=closes.get(ticker),ticker=ticker)
+            if move!="Unavailable":
+                ends=scanner_engine.candle_end_times(scanner_engine._as_ist(frame.index),timeframe)
+                bars=scanner_engine._clean(frame.loc[ends==target])
+                if len(bars)==1:
+                    op=float(bars.iloc[0]["Open"])
+                    cl=float(closes[ticker]) if final and ticker in closes else float(bars.iloc[0]["Close"])
+                    if np.isfinite(op) and np.isfinite(cl) and op>0 and cl>0:
+                        row.update({"Candle end (IST)":target.tz_convert(IST).strftime("%d-%b-%Y %H:%M IST"),
+                                    "Data status":"Latest completed candle","Open":op,"Close":cl})
+        if row["Data status"]!="Latest completed candle":missing.append(ticker)
+        rows.append(row)
+    result=pd.DataFrame(rows)
+    result.attrs.update(imt_universe_size=len(symbols),imt_missing_or_stale=missing,imt_full_fresh_universe=not missing)
+    return result
+
+
+def _render_ranked_fno_market():
+    """Default subscribed market-data view: no manual stock selection needed."""
+    from market_data_service import get_service,market_rank_job
+    from customer_view import project_market_ranking
+    if not _paid_analytics_access("fno_index"):
+        st.warning("Subscription access could not be verified.")
+        return
+    mode=st.radio("Market view",["Intraday","Positional"],horizontal=True,key="ranked_fno_mode")
+    timeframes=["5m","10m","15m","30m"] if mode=="Intraday" else ["30m","1h","4h","1d","1w","1mo"]
+    tf=st.selectbox("Timeframe",timeframes,index=0 if mode=="Intraday" else 3,key=f"ranked_fno_tf_{mode}")
+    tickers=tuple(DEFAULT_FNO_TICKERS)
+    service=get_service()
+    st.markdown(f"#### Ranked F&O Stocks · {tf}")
+    st.caption("All available F&O scanner stocks · ranked by observed completed-candle movement (absolute percentage). Green = rising, red = falling.")
+    refresh=st.button("Refresh ranking",key="ranked_fno_refresh",width="stretch")
+    if service is None:
+        st.info("Automatic market ranking is temporarily unavailable.")
+        return
+    job=market_rank_job(tickers,tf)
+    changed=st.session_state.get("ranked_fno_job")!=job.key
+    st.session_state["ranked_fno_job"]=job.key
+    service.request([job],priority=bool(changed or refresh))
+    @st.fragment(run_every=5.0)
+    def show_rank():
+        if not _paid_analytics_access("fno_index"):
+            st.warning("Subscription access could not be verified.")
+            return
+        current=service.read(job)
+        frame=current["frame"]
+        if frame is None:
+            service.request([job],priority=False)
+            st.info("Preparing completed-candle rankings automatically. No stock selection is required.")
+            return
+        boundary=current["boundary"]
+        latest=boundary==current["target"]
+        view=project_market_ranking(frame,boundary=boundary,latest=latest)
+        st.caption(f"{len(view)}/{len(tickers)} stocks with verified data · candle {_scan_candle_label(boundary)}")
+        if not latest:
+            st.warning("Showing the last verified ranking; newer candle is being prepared.")
+        if view.empty:
+            st.info("No verified completed-candle results yet.")
+            return
+        _render_customer_cards(view,f"ranked_fno_{tf}",download_name=f"fno_{tf}_market_ranking.csv")
+        st.caption("Observed underlying price movement, not an option-premium or predictive model ranking.")
+    show_rank()
+
+
 def render_paid_fno_and_index_tab() -> None:
     if _verified_live_research("fno_index"):
         _private_render_paid_fno_and_index_tab()
         return
     if _render_subscription_gate(module_key="fno_index", title="F&O & Index Analytics",
-        subtitle="User-selected NSE securities and indices, completed-candle data and technical statistics.",
+        subtitle="Rank-wise F&O stocks for each completed-candle timeframe.",
         plans=[("F&O Analytics Monthly", "₹2,000 / month", "Monthly analytics access"),
                ("F&O Analytics 6 Months", "₹4,000 / 6 months", "Six-month analytics access"),
                ("F&O Analytics Annual", "₹6,000 / year", "Annual analytics access")]):
-        st.caption("Choose securities to explore market data with your active subscription.")
-        render_objective_analytics("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, module_key="fno_index")
+        _render_ranked_fno_market()
+        if st.toggle("Custom watchlist / index analytics",value=False,key="fno_custom_watchlist"):
+            render_objective_analytics("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, module_key="fno_index")
         render_historical_tier_lab("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, "fno_index")
 
 

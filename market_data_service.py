@@ -66,6 +66,11 @@ def fno_jobs(fin, tf, count, lookback, mode):
     )
 
 
+def market_rank_job(tickers, tf):
+    """Shared factual completed-candle rankings, one job per selected universe/timeframe."""
+    return Job.make(tuple(dict.fromkeys(tickers)), tf, source_tag='market_rank_v1')
+
+
 def daily_job(tickers, tf, latest_only=True, include_fallback=True):
     return Job.make(tickers, tf, source_tag='daily_live', latest_only=bool(latest_only),
                     include_fallback=bool(include_fallback))
@@ -344,7 +349,9 @@ class Scheduler:
             self.last_attempt[job.key] = (key, time.monotonic()+delay, attempts)
             LOG.warning('AUTO SCAN START %s candle=%s', job.label, key)
             params = dict(job.params)
-            if params.get('source_tag') == 'daily_live':
+            if params.get('source_tag') == 'market_rank_v1':
+                frame = self.fin.run_scheduled_market_rank(job.tickers, job.interval, now)
+            elif params.get('source_tag') == 'daily_live':
                 frame = self.fin.run_scheduled_daily_scan(job.interval, job.tickers,
                     params['latest_only'], params['include_fallback'], now)
             else:
@@ -360,7 +367,7 @@ class Scheduler:
                 safe = (newest is not None and newest > boundary and
                         newest.date() == boundary.date() and job.interval in scanner_engine.INTRADAY_TFS and
                         params.get('source_tag') in {'daily_live', 'paid_index_setups',
-                            'paid_fno_intraday', 'paid_fno_positional'})
+                            'paid_fno_intraday', 'paid_fno_positional', 'market_rank_v1'})
                 if not safe:
                     LOG.warning('AUTO SCAN superseded %s candle=%s; newest boundary will be queued', job.label, key)
                     return
