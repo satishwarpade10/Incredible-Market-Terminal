@@ -39,6 +39,7 @@ import angel_data
 from first_candle_momentum import MONITOR
 from institutional_context import parse_book
 from option_momentum import PILOT, MAX_TOKENS
+from nfo_ws_candles import SHADOW, enabled as shadow_enabled, MAX_CONTRACTS, MAX_SOCKET_TOKENS
 
 log = logging.getLogger("imt.live")
 if not log.handlers:
@@ -100,6 +101,8 @@ class _Feed:
         self.subs: Dict[str, Tuple[str, str]] = {}    # ticker -> (angel symbol, token)
         self.by_token: Dict[str, str] = {}            # token -> ticker
         self.nfo_tokens = set()   # separate exchange segment; never enter cash/REST maps
+        self.nfo_pilot_tokens = set()
+        self.nfo_shadow_tokens = set()
         self.nfo_day = None
         self.nfo_resubscribe = False
         self.viewer_symbols = set()  # scanner-only subscriptions must never add REST polling traffic
@@ -208,6 +211,8 @@ class _Feed:
             if message.get("exchange_type")==2:
                 if self.connected and self.mode=="websocket":
                     PILOT.ingest(message,_time.time())
+                    if shadow_enabled():
+                        SHADOW.ingest(message,_time.time())
                 return
             if message.get("exchange_type") not in (None, _NSE_CM):return
             token = str(message.get("token", "")).strip().strip('"')
@@ -272,41 +277,59 @@ class _Feed:
                 except Exception as exc:
                     self.last_error = f"subscribe failed: {exc}"[:150]
 
-    def subscribe_options(self, contracts, day):
-        """Bounded read-only NFO SNAP_QUOTE subscription on the existing socket.
-        No REST polling, no separate login/socket, no trading calls.
-        """
+    def subscribe_options(self, contracts, day, *, shadow=False):
+        """Shared socket, separate pilot/shadow token caps. No REST polling."""
+        if shadow and not shadow_enabled():return []
         with self.lock:
             sws=self.sws
             if not sws or not self.connected or self.mode!="websocket":return []
             if self.nfo_day!=day:
                 if self.nfo_tokens:
                     try:
-                        sws.unsubscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":sorted(self.nfo_tokens)}])
+                        tokens=sorted(self.nfo_tokens)
+                        for i in range(0,len(tokens),_SUB_CHUNK):
+                            sws.unsubscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":tokens[i:i+_SUB_CHUNK]}])
                     except Exception:
-                        # Do not add new subscriptions when previous cleanup is uncertain.
                         return []
-                self.nfo_tokens.clear();self.nfo_day=day;self.nfo_resubscribe=False
+                self.nfo_tokens.clear();self.nfo_pilot_tokens.clear();self.nfo_shadow_tokens.clear()
+                self.nfo_day=day;self.nfo_resubscribe=False
             if self.nfo_resubscribe and self.nfo_tokens:
                 try:
-                    sws.subscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":sorted(self.nfo_tokens)}])
+                    tokens=sorted(self.nfo_tokens)
+                    for i in range(0,len(tokens),_SUB_CHUNK):
+                        sws.subscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":tokens[i:i+_SUB_CHUNK]}])
                     self.nfo_resubscribe=False
                 except Exception:
                     self.last_error="NFO research resubscription unavailable"
                     return []
-            # Keep a generous total-token safety budget, including existing cash.
-            cap=min(MAX_TOKENS,max(0,800-len(self.subs)))
-            room=max(0,cap-len(self.nfo_tokens))
-            new=list({c.token:c for c in contracts if c.token not in self.nfo_tokens and c.expiry>day}.values())[:room]
-            if not new:return []
-            try:
-                sws.subscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":[c.token for c in new]}])
-            except Exception:
-                self.last_error="NFO research subscription unavailable"
-                return []
-            self.nfo_tokens.update(c.token for c in new)
-            PILOT.register(new)
-            return new
+            active=self.nfo_shadow_tokens if shadow else self.nfo_pilot_tokens
+            cap=MAX_CONTRACTS if shadow else MAX_TOKENS
+            remaining=max(0,cap-len(active))
+            total_room=max(0,MAX_SOCKET_TOKENS-len(self.subs)-len(self.nfo_tokens))
+            # A shared token needs no second provider subscription.
+            candidates=list({c.token:c for c in contracts if c.token not in active and c.expiry>day}.values())
+            accepted=[]
+            for c in candidates:
+                if len(accepted)>=remaining:break
+                if c.token in self.nfo_tokens:
+                    accepted.append(c)
+                elif total_room>0:
+                    accepted.append(c);total_room-=1
+            already=[c for c in accepted if c.token in self.nfo_tokens]
+            new=[c for c in accepted if c.token not in self.nfo_tokens]
+            done=list(already)
+            for i in range(0,len(new),_SUB_CHUNK):
+                chunk=new[i:i+_SUB_CHUNK]
+                try:
+                    sws.subscribe("imtnfo",_MODE_QUOTE,[{"exchangeType":2,"tokens":[c.token for c in chunk]}])
+                except Exception:
+                    self.last_error="NFO research subscription unavailable"
+                    break
+                self.nfo_tokens.update(c.token for c in chunk);done.extend(chunk)
+            active.update(c.token for c in done)
+            if shadow:SHADOW.register(done,day,_time.time())
+            else:PILOT.register(done)
+            return done
 
     def _run_ws_once(self) -> None:
         smart = angel_data.session()
@@ -336,6 +359,7 @@ class _Feed:
             MONITOR.reset()  # no continuous-candle assumptions across reconnects
             with self.lock:
                 PILOT.reset_feed()
+                SHADOW.disconnect(_time.time())
                 self.nfo_resubscribe=bool(self.nfo_tokens)
             self.connected, self.mode = True, "websocket"
             log.info("Live WebSocket connected")
@@ -348,7 +372,8 @@ class _Feed:
         def on_close(wsapp, *args):
             self.connected = False
             MONITOR.reset()
-            with self.lock:PILOT.reset_feed()
+            with self.lock:
+                PILOT.reset_feed();SHADOW.disconnect(_time.time())
             log.info("Live WebSocket closed")
 
         sws.on_open, sws.on_data, sws.on_error, sws.on_close = on_open, self._on_data, on_error, on_close
@@ -392,7 +417,8 @@ class _Feed:
                 self.last_error = f"websocket crashed: {exc}"[:150]
                 log.warning("Live WebSocket crashed: %s", exc)
             self.connected, self.sws = False, None
-            with self.lock:PILOT.reset_feed()
+            with self.lock:
+                PILOT.reset_feed();SHADOW.disconnect(_time.time())
             if self.stop_flag:
                 break
             try:
@@ -428,6 +454,9 @@ def subscribe_momentum(tickers: Iterable[str]) -> None:
 
 def subscribe_option_research(contracts,day):
     return _feed.subscribe_options(contracts,day)
+
+def subscribe_option_shadow(contracts,day):
+    return _feed.subscribe_options(contracts,day,shadow=True)
 
 def momentum_connected() -> bool:
     return _feed.connected and _feed.mode == "websocket"
