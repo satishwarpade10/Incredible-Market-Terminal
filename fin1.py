@@ -3602,7 +3602,7 @@ def _render_first_candle_momentum(tickers, module_key=None) -> None:
     if not authorized():
         return
     from first_candle_momentum import MONITOR
-    from customer_view import project_momentum_windows, momentum_cards_html
+    from customer_view import project_momentum_windows, momentum_cards_html, project_option_windows, option_cards_html
     import time as clock
     prefix="fno_momentum_window" if module_key else "admin_momentum_window"
     @st.fragment(run_every=5.0)
@@ -3611,54 +3611,92 @@ def _render_first_candle_momentum(tickers, module_key=None) -> None:
             st.rerun()
             return
         admin=_verified_private_admin()
-        st.subheader("Fresh Momentum · F&O Stocks")
+        st.subheader("Option Momentum · F&O Stocks" if module_key=="fno_index" else "Fresh Momentum · F&O Stocks")
         now=clock.time()
         connected=live_feed.momentum_connected()
         rows,coverage=MONITOR.snapshot(tickers,now,connected)
         if not live_feed.is_market_open():
             st.caption("Market closed. No fresh live observations.")
         elif not connected:
-            st.caption("Live trade data unavailable. No fresh shortlist.")
+            st.warning("Live trade data interrupted. No verified option or cash shortlist; review any existing observation independently.")
         else:
             observations=MONITOR.window_snapshot(tickers,now,connected)
             public=project_momentum_windows(observations)
-            st.caption(f"Fresh cash data: {coverage}/{len(tickers)} stocks · updates every 5 seconds")
+            st.caption(f"Fresh underlying data: {coverage}/{len(tickers)} stocks · updates every 5 seconds")
             choice=st.radio("Observed direction",["All","Rising","Falling"],horizontal=True,key=f"{prefix}_direction")
             if choice!="All":public=public.loc[public["Observed direction"].eq(choice)]
-            fresh=public.loc[public["Stage"].eq("Fresh")]
-            tracking=public.loc[public["Stage"].isin(["Tracking","20-minute review"])]
-            ended=public.loc[~public["Stage"].isin(["Fresh","Tracking","20-minute review"])]
             dark=st.session_state.get("imt_dark",False)
-            # Read-only on-screen alerts. Alert values are from the projected,
-            # safe observations; no automatic order or inferred option P&L.
-            alerts=public.loc[public["Stage"].isin(["20-minute review","Momentum weakened","Liquidity weakened","Data interrupted","Window ended","Milestone reached","Momentum stalled"])]
-            if not alerts.empty:
-                st.markdown("#### Exit Review Alerts")
-                for _,alert in alerts.iterrows():
-                    # Cash moves only; flag observed state, not a trade recommendation.
-                    msg=f"{alert['Stock']} · {alert['Stage']} · {alert['Alert at (IST)']} IST · cash move {alert['Cash move (%)']:+.2f}%"
-                    if alert["Stage"]=="Milestone reached":
-                        st.success(msg)
-                    elif alert["Stage"] in ("Momentum weakened","Momentum stalled","Liquidity weakened","Data interrupted"):
-                        st.warning(msg)
-                    else:
-                        st.info(msg)
-            if fresh.empty:
-                st.info("No fresh momentum observation right now. Older moves are not new opportunities.")
-            else:
-                st.caption(f"{len(fresh)} fresh observations · priority order")
-                show_all=st.checkbox("Show all fresh stocks",key=f"{prefix}_all") if len(fresh)>12 else False
-                st.markdown(momentum_cards_html(fresh if show_all else fresh.head(12),dark=dark),unsafe_allow_html=True)
-            st.markdown("#### 20–30 minute observation window")
-            st.caption("Exit review at 20 minutes · observation ends at 30 minutes. Weak or stalled momentum and an observed move milestone may trigger an earlier review.")
-            if tracking.empty:
-                st.caption("No ongoing observations.")
-            else:
-                st.markdown(momentum_cards_html(tracking,dark=dark),unsafe_allow_html=True)
-            if not ended.empty:
-                with st.expander("Recently ended observations",expanded=False):
+            if module_key=="fno_index":
+                from option_momentum import PILOT
+                _,option_rows=PILOT.snapshot(now,connected)
+                option_ready,quoted,requested=PILOT.coverage(now,connected)
+                if not option_ready or not quoted:
+                    st.warning("Fresh option quote coverage unavailable. No option confirmation unless verified data returns.")
+                else:
+                    st.caption(f"Fresh two-sided option quotes: {quoted}/{requested} tracked contracts")
+                options=project_option_windows(option_rows,observations,tickers,now)
+                if not option_ready or not quoted:
+                    options=options.loc[~options["Stage"].isin(["Fresh","Tracking","20-minute review"])]
+                if choice!="All":options=options.loc[options["Observed direction"].eq(choice)]
+                option_fresh=options.loc[options["Stage"].eq("Fresh")]
+                option_tracking=options.loc[options["Stage"].isin(["Tracking","20-minute review"])]
+                option_reviews=options.loc[~options["Stage"].isin(["Fresh","Tracking"])]
+                st.caption("Observed stock-option premium momentum · limited live contract coverage. Ranking is not a predicted return.")
+                if not option_reviews.empty:
+                    st.markdown("#### Momentum Review Alerts")
+                    for _,alert in option_reviews.iterrows():
+                        label=f"{alert['Stock']} · {alert['Stage']} · {alert['Review at (IST)']} IST"
+                        if alert["Stage"]=="Cash milestone review":st.success(label)
+                        elif alert["Stage"] in ("Premium weakening","Option liquidity weakened","Data interrupted","Cash momentum weakened","Cash liquidity weakened","Cash momentum stalled"):st.warning(label)
+                        else:st.info(label)
+                st.markdown("#### Fresh option momentum")
+                if option_fresh.empty:
+                    if option_ready and quoted:st.info("No verified fresh option momentum within current quote coverage.")
+                else:
+                    st.caption(f"{len(option_fresh)} confirmed observations · priority order")
+                    all_options=st.checkbox("Show all confirmed stocks",key=f"{prefix}_options_all") if len(option_fresh)>12 else False
+                    st.markdown(option_cards_html(option_fresh if all_options else option_fresh.head(12),dark=dark),unsafe_allow_html=True)
+                st.markdown("#### Active observation windows")
+                if option_tracking.empty:st.caption("No active verified option observations.")
+                else:st.markdown(option_cards_html(option_tracking,dark=dark),unsafe_allow_html=True)
+                st.caption("20-minute review · 30-minute window end · earlier review on detected weakening, cash milestone or data interruption. Premium quotes are observations, not fills or guaranteed returns.")
+                # Cash-only research remains available, but never mingles with the
+                # actual option-confirmed list or its ranking.
+            from contextlib import nullcontext
+            with (st.expander("Underlying cash observations (separate from option confirmation)",expanded=False) if module_key=="fno_index" else nullcontext()):
+                fresh=public.loc[public["Stage"].eq("Fresh")]
+                tracking=public.loc[public["Stage"].isin(["Tracking","20-minute review"])]
+                ended=public.loc[~public["Stage"].isin(["Fresh","Tracking","20-minute review"])]
+                # Read-only on-screen alerts. Alert values are from the projected,
+                # safe observations; no automatic order or inferred option P&L.
+                alerts=public.loc[public["Stage"].isin(["20-minute review","Momentum weakened","Liquidity weakened","Data interrupted","Window ended","Milestone reached","Momentum stalled"])]
+                if not alerts.empty:
+                    st.markdown("#### Underlying momentum review")
+                    for _,alert in alerts.iterrows():
+                        # Cash moves only; flag observed state, not a trade recommendation.
+                        msg=f"{alert['Stock']} · {alert['Stage']} · {alert['Alert at (IST)']} IST · cash move {alert['Cash move (%)']:+.2f}%"
+                        if alert["Stage"]=="Milestone reached":
+                            st.success(msg)
+                        elif alert["Stage"] in ("Momentum weakened","Momentum stalled","Liquidity weakened","Data interrupted"):
+                            st.warning(msg)
+                        else:
+                            st.info(msg)
+                if fresh.empty:
+                    st.info("No fresh momentum observation right now. Older moves are not new opportunities.")
+                else:
+                    st.caption(f"{len(fresh)} fresh observations · priority order")
+                    show_all=st.checkbox("Show all fresh stocks",key=f"{prefix}_all") if len(fresh)>12 else False
+                    st.markdown(momentum_cards_html(fresh if show_all else fresh.head(12),dark=dark),unsafe_allow_html=True)
+                st.markdown("#### 20–30 minute observation window")
+                st.caption("Exit review at 20 minutes · observation ends at 30 minutes. Weak or stalled momentum and an observed move milestone may trigger an earlier review.")
+                if tracking.empty:
+                    st.caption("No ongoing observations.")
+                else:
+                    st.markdown(momentum_cards_html(tracking,dark=dark),unsafe_allow_html=True)
+                if not ended.empty:
+                    st.markdown("#### Recently ended observations")
                     st.markdown(momentum_cards_html(ended,dark=dark),unsafe_allow_html=True)
-            st.caption("Underlying cash moves only. Option strike, expiry, premium and contract liquidity are not verified here. Sampled live trades may be delayed; no trade instruction or guaranteed move.")
+                st.caption("Underlying cash moves only. Option strike, expiry, premium and contract liquidity are not verified here. Sampled live trades may be delayed; no trade instruction or guaranteed move.")
         if admin:
             with st.expander("Option premium research · private",expanded=False):
                 from option_momentum import PILOT

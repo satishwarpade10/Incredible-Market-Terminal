@@ -1,4 +1,4 @@
-"""Private research: verify real NFO option premiums alongside cash momentum.
+"""Verify real NFO option premiums alongside cash momentum.
 
 No orders, option-chain REST polling, implied Greeks, assumed fills or FII/DII
 identity. A bounded subset is warmed on the existing WebSocket; missing data
@@ -159,8 +159,11 @@ class OptionResearch:
             self.tapes.clear()
             for e in self.events.values():
                 if not e.get("ended"):
-                    e["status"]="Data interrupted";e["ended"]=True
+                    self.finish(e,"Data interrupted",self.asof or e["detected"])
             self.asof=None
+    @staticmethod
+    def finish(e,status,now):
+        e.update(status=status,ended=True,ended_at=now)
     def new_day(self,d):
         with self.lock:
             if self.day!=d:
@@ -204,14 +207,14 @@ class OptionResearch:
                 live=x["stage"] in ("Fresh","Tracking","20-minute review")
                 if e is None:
                     if x["stage"]!="Fresh":continue
-                    e=self.events[key]=dict(ticker=x["ticker"],detected=x["detected"],kind="CE" if x["side"]==1 else "PE",status="Awaiting verified premium",ended=False,token=None,confirmed=None)
+                    e=self.events[key]=dict(ticker=x["ticker"],detected=x["detected"],kind="CE" if x["side"]==1 else "PE",status="Awaiting verified premium",ended=False,ended_at=None,token=None,confirmed=None)
                 if e["ended"]:continue
                 if not live or now>=x["detected"]+1800:
-                    e.update(status="Cash "+x["stage"] if not live else "30-minute window ended",ended=True)
+                    self.finish(e,"Cash "+x["stage"] if not live else "30-minute window ended",now)
                     continue
                 if e["token"] is None:
                     if x["stage"]!="Fresh" or now>=x["fresh_until"]:
-                        e.update(status="No timely option confirmation",ended=True);continue
+                        self.finish(e,"No timely option confirmation",now);continue
                     valid=[]
                     for c in near_contracts(self.catalog.get(x["ticker"],()),x["price"],e["kind"]):
                         tape=self.tapes.get(c.token)
@@ -225,18 +228,24 @@ class OptionResearch:
                              activity=r["volume_change"],oi_change=r["oi_change"],score=r["score"],status="Premium confirmed (research)")
                 else:
                     tape=self.tapes.get(e["token"]);q=tape.fresh(now) if tape else None
-                    if q is None:e.update(status="Option quote interrupted",ended=True);continue
+                    if q is None:self.finish(e,"Option quote interrupted",now);continue
                     e["quote"]=q;e["peak"]=max(e["peak"],q.mid)
-                    if q.spread>MAX_SPREAD:e.update(status="Option liquidity review",ended=True)
+                    if q.spread>MAX_SPREAD:self.finish(e,"Option liquidity review",now)
                     elif q.mid<=e["reference_mid"]*.96 or (e["peak"]>=e["reference_mid"]*1.03 and q.mid<=e["peak"]*.98):
-                        e.update(status="Premium weakening review",ended=True)
+                        self.finish(e,"Premium weakening review",now)
                     elif now-x["detected"]>=1200:e["status"]="20-minute review"
                     else:e["status"]="Tracking premium"
             # Stopped/removed cash observation must never silently continue.
             known={(x["ticker"],x["detected"]) for x in events}
             for k,e in list(self.events.items()):
-                if k not in known and not e["ended"]:e.update(status="Cash observation ended",ended=True)
+                if k not in known and not e["ended"]:self.finish(e,"Cash observation ended",now)
                 if now-e["detected"]>2100:del self.events[k]
+    def coverage(self,now,connected):
+        """Neutral actual quote coverage for authorized viewers, no strategy data."""
+        with self.lock:
+            if not connected or not market(now) or self.asof is None or not 0<=now-self.asof<=15:
+                return False,0,0
+            return True,sum(t.fresh(now) is not None for t in self.tapes.values()),len(self.contracts)
     def snapshot(self,now,connected):
         with self.lock:
             status=self.status if connected else "WebSocket unavailable"
@@ -245,12 +254,20 @@ class OptionResearch:
             for e in self.events.values():
                 q=e.get("quote");c=e.get("contract")
                 # Ended observations carry explicitly timestamped last known quotes.
-                if not e["ended"] and q and not (0<=now-q.exchange<=STALE and 0<=now-q.trade<=STALE):q=None
+                if not e["ended"] and c:
+                    # Use current tape, not a previously evaluated quote. Do not
+                    # publish an active observation when the book has gone stale
+                    # or has already breached a review threshold between steps.
+                    tape=self.tapes.get(c.token)
+                    q=tape.fresh(now) if tape else None
+                    if q and (q.spread>MAX_SPREAD or q.mid<=e["reference_mid"]*.96 or
+                              (e["peak"]>=e["reference_mid"]*1.03 and q.mid<=e["peak"]*.98)):
+                        q=None
                 rows.append({"Stock":e["ticker"],"Cash detected (IST)":clock(e["detected"]),"Status":e["status"],
                     "Contract":c.symbol if c else None,"Expiry":str(c.expiry) if c else None,"Strike":c.strike if c else None,
-                    "Lot size":c.lot if c else None,"Confirmed (IST)":clock(e["confirmed"]),
+                    "Lot size":c.lot if c else None,"Confirmed (IST)":clock(e["confirmed"]),"Alert at (IST)":clock(e.get("ended_at")),
                     "Last bid":q.bid if q else None,"Last ask":q.ask if q else None,"Last premium":q.ltp if q else None,
-                    "Quote time (IST)":clock(q.exchange) if q else None,
+                    "Quote time (IST)":clock(q.exchange) if q else None,"Option trade time (IST)":clock(q.trade) if q else None,
                     "Spread (%)":round(q.spread,2) if q else None,"OI (raw)":q.oi if q else None,
                     "Confirmation premium change (%)":round(e["confirmation_change"],2) if c else None,
                     "Confirmation trade change (%)":round(e["confirmation_trade_change"],2) if c else None,
