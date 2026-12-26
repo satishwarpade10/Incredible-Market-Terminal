@@ -2520,14 +2520,14 @@ def _direction_style(df: pd.DataFrame, *, snapshot_movement=False):
         return [f"background-color: {color}; color: {ink}" if color else ""] * len(row)
     return df.style.apply(style_row, axis=1).format(precision=2)
 
-_COMPACT_RENAME = {"QualityRank": "Rank", "CombinedRankScore": "Combined", "TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
+_COMPACT_RENAME = {"QualityRank": "Rank", "ForwardRankScore": "Follow-through", "ForwardHorizonStatus": "Window status", "CombinedRankScore": "Combined", "TechnicalScore": "Score", "Close": "Entry", "StopLoss": "SL", "Target1R": "T1",
                    "Target2R": "T2", "RewardRisk": "R:R", "RiskPct": "Risk%", "TechnicalEvidence": "Why",
                    "PremiumTier": "Tier", "MomentumSpike": "Spike", "PriceActionScore": "PA",
                    "EntryPattern": "Pattern", "StructureScore": "Str", "TierChecks": "Checks",
                    "PriorRedRun": "Run", "RedLegScore": "Leg",
                    "AccelerationMode": "5m Momentum", "AccelerationSignalIST": "5m Signal Time",
                    "AccelerationLocalRVOL": "Local RVOL"}
-_COMPACT_ORDER = ["Rank", "Ticker", "Direction", "Timeframe", "5m Momentum", "5m Signal Time", "Local RVOL", "Tier", "Spike", "Pattern", "Grade", "Combined", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
+_COMPACT_ORDER = ["Rank", "Ticker", "Direction", "Timeframe", "5m Momentum", "5m Signal Time", "Local RVOL", "Tier", "Spike", "Pattern", "Grade", "Follow-through", "Window status", "Combined", "Score", "Run", "Leg", "PA", "Str", "Entry", "SL", "T1", "T2",
                   "R:R", "Risk%", "Qty", "Why"]
 
 
@@ -2583,7 +2583,9 @@ def _render_scan_table(df: pd.DataFrame, key: str, module_key=None) -> None:
             st.caption(f"{len(view)} shown, {hidden} lower-grade (C) hidden.")
     if not view.empty:
         st.dataframe(_direction_style(_compact_trade_view(view, float(risk_amount))), width='stretch', hide_index=True)
-        if "AccelerationPriority" in view.columns and pd.to_numeric(view["AccelerationPriority"], errors="coerce").fillna(0).gt(0).any():
+        if "ForwardRankScore" in view.columns:
+            st.caption("Follow-through research: next-open underlying move, fixed timeframe horizon. Confirmed candidates first; watch and inadequate remaining session-time observations later. Not a win probability.")
+        elif "AccelerationPriority" in view.columns and pd.to_numeric(view["AccelerationPriority"], errors="coerce").fillna(0).gt(0).any():
             st.caption("5m Early Momentum comes first, then Pre-Spike Watch (not an entry), then original tiers. Local RVOL is not same-slot RVOL. Watch-only has no trade plan.")
         st.caption("Tier 3 = HCLTECH-type red-leg reversal (highest original tier): Run = consecutive opposite-colour candles before "
                    "the entry candle, Leg = how completely the entry candle recaptured that leg (0-100).")
@@ -3113,6 +3115,14 @@ def _scan_custom_universe_core(
         )
         if use_new:
             row_dict.update(ev)
+        if quant_enabled:
+            try:
+                direction = "LONG" if quant_investment else ev.get("Direction") if ev else None
+                forward = scanner_engine.forward_observation(df, interval, scan_cutoff, direction)
+                if forward is not None:
+                    row_dict.update(forward)
+            except Exception:
+                logging.getLogger("imt.market_data").exception("Forward horizon research unavailable for %s", tkr)
         if movement_meta is not None and source_tag != "paid_index_setups":
             movement_meta["values"][tkr] = _selected_candle_move(df, interval, scan_cutoff, daily_close=display_daily_closes.get(tkr), ticker=tkr)
         rows.append(row_dict)
@@ -3157,6 +3167,7 @@ def _scan_custom_universe_core(
         try:
             result = scanner_engine.rank_with_institutional_context(result, quant_rows, investment_rows,
                         timeframe=interval, horizon=horizon)
+            result = scanner_engine.rank_forward_candidates(result, interval)
         except Exception:
             logging.getLogger("imt.market_data").exception("Combined rank unavailable; preserving original ranking")
     logging.getLogger("imt.market_data").warning("Scan %s %s: data %.2fs, technical %.2fs, ranking %.2fs, total %.2fs", source_tag, interval, data_elapsed, technical_elapsed, time_module.perf_counter()-started-data_elapsed-technical_elapsed, time_module.perf_counter()-started)
@@ -3710,7 +3721,9 @@ def _render_subscriber_research_table(df, key, module_key):
         st.warning("Research access could not be verified.")
         return
     view = _subscriber_research_projection(_scanner_display_df(df))
-    if "CombinedRankScore" in df.columns:
+    if "ForwardRankScore" in df.columns:
+        st.caption("Priority order · #1 is first. Experimental timeframe follow-through research; not a guarantee of the next move. Filters preserve rank.")
+    elif "CombinedRankScore" in df.columns:
         st.caption("Priority order · #1 is first. Experimental combined research ranking uses timeframe and daily evidence; filters preserve rank.")
     else:
         st.caption("Priority order · #1 is first. Original ranking; combined research will appear at the next verified scan.")
@@ -4206,7 +4219,9 @@ def _render_institutional_shadow(df):
         except (TypeError, ValueError):
             fresh = False
         st.caption(f"{q['timeframe']} · {q['boundary']} · {'current completed boundary' if fresh else 'older / unverified boundary'} · {q['evaluated']}/{q['universe']} evaluated")
-        st.caption("Independent research detail. Combined ranking preserves original entry eligibility and priority tiers. Price/volume proxies are not FII/DII trades, actual turnover, option liquidity or guaranteed returns.")
+        st.caption("Independent research detail. Follow-through ranking preserves original entry eligibility and first-candle priority; tiers break score ties. Price/volume proxies are not FII/DII trades, actual turnover, option liquidity or guaranteed returns.")
+        if "ForwardRankScore" in df.columns:
+            st.caption("Forward evidence: completed-candle structure plus matured comparable windows. Targets are experimental underlying excursion thresholds; analog frequencies are descriptive, not calibrated future probabilities or option returns.")
         if q.get("mode") == "investment":
             st.caption("Price-only risk-adjusted momentum, volatility, drawdown and liquidity. No fundamental quality/value or confirmed corporate-action adjustment; minimum 10 eligible stocks.")
         if not q.get("rows"):
@@ -4366,6 +4381,16 @@ def _private_render_paid_fno_and_index_tab() -> None:
         if _verified_private_admin():
             live_feed.render_live_price_table(fno_df["Ticker"].tolist(), key="fno_live")
         pick=st.selectbox("Stock Chart Analysis (all ranked candidates)" if admin else "Choose stock to view chart",fno_df["Ticker"].tolist(),format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"),key="paid_fno_chart_pick")
+        if _verified_private_admin() and st.button("Validate next-window follow-through (research only)",key="fno_forward_replay"):
+            try:
+                replay_cutoff=pd.Timestamp.now(tz=IST)
+                frames=_fetch_paid_timeframe([str(pick)],active_tf,completed_as_of=replay_cutoff,recover_stale=False)
+                summary,replayed=scanner_engine.backtest_forward_horizon(frames.get(str(pick)),active_tf,replay_cutoff)
+                st.json(summary)
+                if not replayed.empty:
+                    st.dataframe(replayed,width="stretch",hide_index=True)
+            except Exception as exc:
+                st.warning(f"Forward research replay unavailable: {type(exc).__name__}")
         row=fno_df[fno_df["Ticker"]==pick].iloc[0]
         chart_tf = active_tf if active_tf in PAID_FNO_TIMEFRAMES else "1d"
         chart_period = PAID_FNO_PERIODS.get(chart_tf, "1y")

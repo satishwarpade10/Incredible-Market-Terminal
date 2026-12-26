@@ -1401,3 +1401,42 @@ def rank_with_institutional_context(frame, trading_rows, investment_rows, *, tim
     """Merge independent research evidence only after original eligibility/enrichment."""
     from institutional_quant import hybrid_rank
     return hybrid_rank(frame, trading_rows, investment_rows, timeframe=timeframe, horizon=horizon)
+
+# ---- horizon-specific follow-through research. Existing entry logic and
+# option alert lifecycle are not changed by these evidence scores.
+def forward_observation(df, tf, cutoff, direction):
+    from forward_momentum import observe
+    if direction not in ("LONG","SHORT") or df is None or df.empty:return None
+    try:
+        d=completed_bars(df,tf,cutoff)
+        expected=expected_completed_end(tf,cutoff)
+        if d.empty or expected is None or candle_end_times(d.index[-1:],tf)[0]!=expected:return None
+        return observe(d,tf,1 if direction=="LONG" else -1)
+    except (TypeError,ValueError,KeyError,OverflowError):
+        return None
+
+
+def rank_forward_candidates(frame,tf):
+    from forward_momentum import rank_forward
+    return rank_forward(frame,tf)
+
+
+def backtest_forward_horizon(df,tf,cutoff=None):
+    """Historical research on original completed-candle signals; labels use the
+    next open, target-before-adverse ordering and fixed timeframe window.
+    No statement of actual fills, options returns, or profitability.
+    """
+    from forward_momentum import replay_completed_signals,HORIZONS
+    if tf not in HORIZONS or df is None or df.empty:return {"status":"insufficient_data"},pd.DataFrame()
+    d=completed_bars(df,tf,cutoff)
+    if len(d)<MIN_BARS+2:return {"status":"insufficient_data"},pd.DataFrame()
+    sigs=detect(d,tf,positions=None)
+    rows=replay_completed_signals(d,tf,sigs)
+    if not rows:return {"status":"no_matured_signals","signals":len(sigs)},pd.DataFrame()
+    out=pd.DataFrame(rows)
+    return {"status":"evaluated","signals":len(sigs),"matured_nonoverlap":len(out),
+            "follow_through_pct":round(float(out.follow_through.mean()*100),2),
+            "target_first_pct":round(float(out.target_first.mean()*100),2),
+            "median_mfe_pct":round(float(out.mfe_pct.median()),3),
+            "median_mae_pct":round(float(out.mae_pct.median()),3),
+            "note":"Original signal research, not combined-model out-of-sample or executed option returns."},out

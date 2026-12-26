@@ -65,7 +65,8 @@ def project_shortlist(df,*,snapshot=False):
                 # Neutral result state only; never disclose the condition, score or trade direction.
                 obs=''
                 if status=='Latest available':
-                    if _number(r.get('WatchOnly'))==1:obs='Watching'
+                    if r.get('ForwardHorizonStatus')=='Insufficient session time':obs='Review only · time window too short'
+                    elif _number(r.get('WatchOnly'))==1:obs='Watching'
                     elif _number(r.get('AccelerationPriority')) in (2,3):obs='Momentum observed'
                 out.append((rank,*values,obs))
     v=pd.DataFrame(out,columns=columns);v.attrs={};return v
