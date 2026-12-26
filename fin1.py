@@ -4317,7 +4317,7 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
         if _verified_private_admin():
             st.caption(f"Shared F&O universe · technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
             with st.expander("Screening diagnostics (admin only)"):
-                st.json(status.get("cash_reasons",{}))
+                st.json(status.get("cash_reasons",{})); from nfo_ws_candles import SHADOW; st.json({"NFO shadow validation (observed only)": SHADOW.status(pd.Timestamp.now(tz=IST).timestamp())})
         else:
             st.caption(f"Verified market coverage: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} stocks")
         if frame.empty:
@@ -4326,7 +4326,7 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
             elif status["pending"]:
                 st.info("Checking premium confirmations…")
             elif status["unavailable"]:
-                st.info("No verified qualifying stock; some premium candles are unavailable.")
+                st.info("Premium verification incomplete. No confirmed stock ranking is available yet.")
             elif status["technical_covered"]<len(DEFAULT_FNO_TICKERS):
                 st.info("No qualifying stocks yet in verified data. Some securities have incomplete data.")
             else:
