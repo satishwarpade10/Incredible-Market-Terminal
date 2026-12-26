@@ -73,7 +73,7 @@ class RankRestoreTests(TestCase):
         fin=Mock();fin.run_scheduled_market_rank.return_value=frame
         store=Mock();store.get.return_value=None
         worker=SimpleNamespace(now=lambda:T,_daily_close_wait=lambda *a:False,_due=lambda *a:True,
-            _is_daily_close=lambda *a:False,last_attempt={},fin=fin,store=store)
+            _is_daily_close=lambda *a:False,_tracks_outcome=lambda *a:True,daily_outcomes={},last_attempt={},fin=fin,store=store)
         ns["run_job"](worker,job)
         fin.run_scheduled_market_rank.assert_called_once_with(("A.NS","B.NS"),"5m",T)
         fin._scan_custom_universe_core.assert_not_called()

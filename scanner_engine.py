@@ -65,6 +65,7 @@ from threading import RLock
 
 import numpy as np
 import pandas as pd
+import nse_calendar as nse
 
 from intraday_acceleration import latest_acceleration, merge_live, FIELDS as ACCELERATION_FIELDS
 
@@ -148,22 +149,8 @@ def _as_ist(index) -> pd.DatetimeIndex:
 
 
 def candle_end_times(index, tf: str) -> pd.DatetimeIndex:
-    """Convert provider OPEN timestamps to NSE candle CLOSE timestamps."""
-    idx = _as_ist(index)
-    day0 = idx.normalize()
-    if tf in INTRADAY_TFS:
-        nominal = idx + pd.Timedelta(minutes=INTRADAY_TFS[tf])
-        sess_close = day0 + _SESSION_CLOSE
-        return nominal.where(~((nominal > sess_close) & (idx < sess_close)), sess_close)
-    if tf == "1d":
-        return day0 + _SESSION_CLOSE
-    if tf == "1w":
-        return day0 + pd.to_timedelta(np.maximum(4 - idx.weekday.to_numpy(), 0), unit="D") + _SESSION_CLOSE
-    if tf == "1mo":
-        month_end = day0 + pd.offsets.MonthEnd(0)
-        weekend = np.maximum(month_end.weekday.to_numpy() - 4, 0)
-        return month_end - pd.to_timedelta(weekend, unit="D") + _SESSION_CLOSE
-    return idx
+    """Convert provider OPEN timestamps using the verified NSE session clock."""
+    return nse.candle_ends(_as_ist(index), tf, INTRADAY_TFS)
 
 
 def completed_bars(df: pd.DataFrame, tf: str, now: Optional[pd.Timestamp] = None) -> pd.DataFrame:
@@ -176,38 +163,8 @@ def completed_bars(df: pd.DataFrame, tf: str, now: Optional[pd.Timestamp] = None
 
 
 def expected_completed_end(tf: str, now: Optional[pd.Timestamp] = None) -> Optional[pd.Timestamp]:
-    """Normal NSE weekday session boundary; no fabricated holiday/provider data.
-
-    Holidays and exceptional sessions need an exchange calendar, not assumed bars.
-    """
-    now = pd.Timestamp.now(tz=IST) if now is None else pd.Timestamp(now)
-    now = now.tz_localize(IST) if now.tzinfo is None else now.tz_convert(IST)
-    day = now.normalize()
-    if tf == "1w":
-        friday = day + pd.Timedelta(days=4 - now.weekday()) + _SESSION_CLOSE
-        return friday if now >= friday else friday - pd.Timedelta(days=7)
-    if tf == "1mo":
-        month_end = day + pd.offsets.MonthEnd(0)
-        last_weekday = month_end - pd.Timedelta(days=max(month_end.weekday() - 4, 0)) + _SESSION_CLOSE
-        if now >= last_weekday:
-            return last_weekday
-        month_end = day.replace(day=1) - pd.Timedelta(days=1)
-        return month_end - pd.Timedelta(days=max(month_end.weekday() - 4, 0)) + _SESSION_CLOSE
-    if tf not in INTRADAY_TFS and tf != "1d":
-        return None
-    start = day + pd.Timedelta(hours=9, minutes=15)
-    close = day + _SESSION_CLOSE
-    if now.weekday() < 5 and now >= close:
-        return close
-    if tf in INTRADAY_TFS and now.weekday() < 5 and now >= start:
-        minutes = INTRADAY_TFS[tf]
-        count = int((now - start) // pd.Timedelta(minutes=minutes))
-        if count:
-            return start + pd.Timedelta(minutes=count * minutes)
-    day -= pd.Timedelta(days=1)
-    while day.weekday() >= 5:
-        day -= pd.Timedelta(days=1)
-    return day + _SESSION_CLOSE
+    """Latest completed NSE candle, including exchange holidays."""
+    return nse.expected_end(tf, now, INTRADAY_TFS)
 
 
 def _clean(df: pd.DataFrame) -> pd.DataFrame:

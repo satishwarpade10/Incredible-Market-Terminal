@@ -17,7 +17,9 @@ def hist(days=6):
 def current(data):
     return pd.DataFrame(data,columns=COLS,index=pd.date_range("2026-12-24 09:15",periods=len(data),freq="5min",tz=TZ))
 def daily(n=150):
-    t=pd.bdate_range(end="2026-12-24",periods=n,tz=TZ)
+    import nse_calendar as nse
+    labels=pd.date_range(end="2026-12-24",periods=max(n*2, n+50),tz=TZ)
+    t=pd.DatetimeIndex([d for d in labels if nse.session(d.date()) is not None][-n:])
     c=100*np.exp(np.arange(n)*.002+.007*np.sin(np.arange(n)*1.2))
     return pd.DataFrame({"Open":c*.999,"High":c*1.004,"Low":c*.996,"Close":c,"Volume":np.full(n,200000)},index=t)
 def mirror(d):

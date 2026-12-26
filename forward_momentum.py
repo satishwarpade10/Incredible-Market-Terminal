@@ -7,6 +7,7 @@ No broker actions or new candidate eligibility.
 from __future__ import annotations
 import numpy as np
 import pandas as pd
+import nse_calendar as nse
 
 IST="Asia/Kolkata"
 # min/max subsequent bars, minimum meaningful underlying % move.
@@ -36,9 +37,12 @@ def _bucket(t):
 
 def _available_future_bars(t,tf):
     if tf not in MINUTES or tf=="4h":return HORIZONS[tf][1]
-    m=MINUTES[tf]
-    minute=t.hour*60+t.minute
-    return max(0,min(HORIZONS[tf][1],(930-min(minute+m,930))//m))
+    window=nse.session(t.date())
+    if window is None:return 0
+    start,end=window
+    width=pd.Timedelta(minutes=MINUTES[tf])
+    if not start<=t<end or (t-start)%width!=pd.Timedelta(0):return 0
+    return max(0,min(HORIZONS[tf][1],(end-min(t+width,end))//width))
 
 def _window(idx,i,tf):
     """Only completed subsequent bars; a missing/short window has no label."""
@@ -56,16 +60,21 @@ def _window(idx,i,tf):
         if not np.all(np.diff(idx.asi8[i:i+count+1])==step) or subsequent[-1].normalize()!=t.normalize():return None
     elif tf=="4h":
         nxt=subsequent[0]
-        # A next bucket can be shortened, or start on next business session.
-        # Unverified weekday holiday gaps are skipped rather than invented.
-        second=t.normalize()+pd.Timedelta(hours=13,minutes=15)
-        nextday=(t.normalize()+pd.offsets.BDay(1))+pd.Timedelta(hours=9,minutes=15)
-        expected=second if t.hour==9 and t.minute==15 else nextday if t==second else None
+        window=nse.session(t.date())
+        if window is None:return None
+        start,end=window
+        if t==start and start+pd.Timedelta(hours=4)<end:
+            expected=start+pd.Timedelta(hours=4)
+        elif t==start or t==start+pd.Timedelta(hours=4)<end:
+            following=nse.next_session(t.date())
+            expected=following[0] if following else None
+        else:expected=None
         if expected is None or nxt!=expected:return None
     elif tf=="1d":
-        if subsequent[0].normalize()!=t.normalize()+pd.offsets.BDay(1):return None
+        following=nse.next_session(t.date())
+        if following is None or subsequent[0].normalize()!=following[0].normalize():return None
     elif tf=="1w":
-        if subsequent[0].tz_localize(None).to_period("W-FRI")!=t.tz_localize(None).to_period("W-FRI")+1:return None
+        if subsequent[0].tz_localize(None).to_period("W-SUN")!=t.tz_localize(None).to_period("W-SUN")+1:return None
     elif tf=="1mo":
         if subsequent[0].tz_localize(None).to_period("M")!=t.tz_localize(None).to_period("M")+1:return None
     return i+1,i+count+1,lo
@@ -158,9 +167,10 @@ def observe(frame,tf,side):
     # Bound CPU/memory, keeping all available history for slower timeframes.
     d=d.tail(2200)
     if tf in MINUTES:
-        t=d.index[-1];start=t.normalize()+pd.Timedelta(hours=9,minutes=15)
-        end=t.normalize()+pd.Timedelta(hours=15,minutes=30)
-        if t.weekday()>=5 or not start<=t<end or (t-start).total_seconds()%(60*MINUTES[tf]):
+        t=d.index[-1];window=nse.session(t.date())
+        if window is None:return None
+        start,end=window
+        if not start<=t<end or (t-start).total_seconds()%(60*MINUTES[tf]):
             return None
         session=d.index[d.index.normalize()==t.normalize()]
         if not session.equals(pd.date_range(session[0],t,freq=f"{MINUTES[tf]}min")):
@@ -196,9 +206,11 @@ def observe(frame,tf,side):
         buckets=np.searchsorted([600,720,780],minute,side="right")
         eligible &= buckets==buckets[-1]
         if tf!="4h":
-            m=MINUTES[tf]
-            horizons=np.clip((930-np.minimum(minute+m,930))//m,0,hi)
-            eligible &= horizons==available
+            width=pd.Timedelta(minutes=MINUTES[tf])
+            starts,ends=nse.bounds(d.index)
+            remain=(ends-d.index-width)/width
+            horizons=np.clip(np.floor(remain),0,hi)
+            eligible &= (horizons==available) & (d.index>=starts) & (d.index<ends)
     # Greedy nearest-neighbour selection with non-overlapping outcome windows.
     occupied=np.zeros(len(d),dtype=bool);labels=[];values=d[COLS].to_numpy(float)
     for j in sorted(np.flatnonzero(eligible),key=lambda k:(distance[k],-k)):

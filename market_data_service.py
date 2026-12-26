@@ -12,6 +12,7 @@ import time
 import os
 import pandas as pd
 import scanner_engine
+import nse_calendar as nse
 from market_cache import ResultStore, SCHEMA
 
 LOG = logging.getLogger('imt.autoscan')
@@ -42,7 +43,8 @@ class Job:
 
     @property
     def key(self):
-        identity = [SCHEMA, self.tickers, self.interval, self.params, self.clock_tf]
+        import nse_calendar as nse
+        identity = [SCHEMA, nse.CACHE_VERSION, self.tickers, self.interval, self.params, self.clock_tf]
         if dict(self.params).get('source_tag') == 'daily_live' and self.interval == '1d':
             identity.append('daily-session-close-v6')
         if dict(self.params).get('source_tag') in {'paid_index_setups', 'paid_fno_intraday', 'paid_fno_positional'}:
@@ -94,6 +96,11 @@ def investment_job(fin, lookback=30, above_sma200=True, *, timeframe="1d"):
 
 def standard_jobs(fin):
     jobs = {}
+    # Warm the daily factual rank for both customer modules even if no page is open.
+    # Other factual timeframes stay shared/on-demand, avoiding duplicated heavy jobs.
+    for tickers in (fin.DEFAULT_FNO_TICKERS, fin.INVESTMENT_CANDIDATE_TICKERS):
+        job = market_rank_job(tickers, '1d')
+        jobs.setdefault(job.key, job)
     # Every available timeframe, both modes, default 10-bar lookback and full universe.
     # Group compatible requests by timeframe; default-priority mode first.
     for tf in TF_ORDER:
@@ -172,13 +179,17 @@ class Scheduler:
         return dict(job.params).get('source_tag') == 'daily_live' and job.interval == '1d'
 
     @staticmethod
+    def _tracks_outcome(job):
+        return Scheduler._is_daily_close(job) or dict(job.params).get('source_tag') == 'market_rank_v1'
+
+    @staticmethod
     def _daily_close_wait(job, now, boundary):
         return (dict(job.params).get('source_tag') == 'daily_live' and job.interval == '1d'
-                and boundary is not None and now < boundary.normalize() + pd.Timedelta(hours=15, minutes=45))
+                and boundary is not None and now < boundary + nse.PUBLICATION_DELAY)
 
     def read(self, job):
         hit = self.store.get(job.key)
-        now = self.now()
+        now = nse.as_ist(self.now())
         paused = False
         target = job.boundary(now)
         target_key = str(target) if target is not None else ''
@@ -207,7 +218,7 @@ class Scheduler:
         # These daily-only modules use completed session data. Give providers
         # time to publish the closing price before freezing the day's result.
         if dict(job.params).get('source_tag') in {'paid_swing_scanner', 'paid_investment_scanner'}:
-            if now < boundary.normalize() + pd.Timedelta(hours=15, minutes=45):
+            if now < boundary + nse.PUBLICATION_DELAY:
                 return False
         if self._daily_close_wait(job, now, boundary):
             return False
@@ -218,7 +229,7 @@ class Scheduler:
             # Partial results are retried at most twice per five minutes, without
             # discarding valid results or hammering a missing ticker.
             pending_close = hit[2].get('imt_display_candle_move', {}).get('final_close_pending', False)
-            if pending_close and now < boundary.normalize() + pd.Timedelta(hours=15, minutes=45):
+            if pending_close and now < boundary + nse.PUBLICATION_DELAY:
                 return False  # final close not yet expected from provider
             if hit[2].get('imt_full_fresh_universe', False) and not pending_close:
                 return False
@@ -235,8 +246,7 @@ class Scheduler:
         # During market hours the completed-candle jobs retain their original
         # priority. After hours, give an explicit historical search a bounded
         # 45-second uninterrupted preparation window, then allow a live job.
-        active = (now.weekday() < 5 and
-                  pd.Timestamp('09:15').time() <= now.time() < pd.Timestamp('15:30').time())
+        active = nse.is_market_open(now)
         urgent = self.history_service is not None and self.history_service.has_urgent_work()
         if active or not urgent:
             self.history_priority_deadline = None
@@ -247,7 +257,7 @@ class Scheduler:
         return mono < self.history_priority_deadline
 
     def step(self):
-        now = self.now()
+        now = nse.as_ist(self.now())
         mono = time.monotonic()
         if self._yield_to_history(now, mono):
             return False
@@ -319,7 +329,7 @@ class Scheduler:
             try:
                 self.run_job(job)
             except Exception:
-                if self._is_daily_close(job):
+                if self._tracks_outcome(job):
                     self.daily_outcomes[job.key] = (str(job.boundary(now)), 'error')
                 LOG.exception('Automatic scanner job failed: %s', job.label)
             finally:
@@ -330,10 +340,11 @@ class Scheduler:
         return False
 
     def run_job(self, job):
+        import nse_calendar as nse
         # All existing provider requests remain inside the same process and share
         # Angel's throttle, Yahoo's lock and the existing scanner lock.
         with scanner_engine.SCAN_LOCK:
-            now = self.now()
+            now = nse.as_ist(self.now())
             boundary = job.boundary(now)
             if boundary is None or self._daily_close_wait(job, now, boundary):
                 return
@@ -343,7 +354,7 @@ class Scheduler:
             key = str(boundary)
             prev = self.last_attempt.get(job.key)
             attempts = prev[2]+1 if prev and prev[0] == key else 1
-            active = now.weekday() < 5 and pd.Timestamp('09:15').time() <= now.time() < pd.Timestamp('15:30').time()
+            active = nse.is_market_open(now)
             # Bounded retry frequency, not a permanent three-attempt stop.
             # Closed-session failures back off to 30 minutes; complete cached
             # jobs never run again for the same boundary.
@@ -377,7 +388,7 @@ class Scheduler:
             total = int(frame.attrs.get('imt_universe_size',0))
             missing = list(frame.attrs.get('imt_missing_or_stale', []))
             if not total or len(missing) >= total:
-                if self._is_daily_close(job):
+                if self._tracks_outcome(job):
                     self.daily_outcomes[job.key] = (key, 'unavailable')
                     self.last_attempt[job.key] = (key, time.monotonic()+delay, attempts)
                 LOG.warning('AUTO SCAN no verified coverage %s expected=%s total=%d missing=%d; keeping last result', job.label, key, total, len(missing))
@@ -389,8 +400,9 @@ class Scheduler:
                 return
             frame.attrs['imt_scheduler_boundary'] = key
             self.store.put(job.key, key, frame)
-            if self._is_daily_close(job):
+            if self._tracks_outcome(job):
                 self.daily_outcomes.pop(job.key, None)
+            if self._is_daily_close(job):
                 if not missing:
                     with self.lock:
                         self.priority.discard(job.key)

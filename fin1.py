@@ -29,6 +29,7 @@ import os
 import angel_data
 import live_feed
 import scanner_engine
+import nse_calendar as nse
 from precision_engine import enrich_candidates, backtest_signal_rules, walk_forward_holdout, clear_snapshot_cache, SECTOR_BY_SYMBOL
 from PIL import Image as PILImage
 
@@ -51,8 +52,6 @@ PAYMENT_API_BASE_URL = "https://imt-payment-api.onrender.com"
 # Enable analytics software subscriptions; set False to pause new sales if needed.
 NEW_ANALYTICS_SUBSCRIPTIONS_ENABLED = True
 IST = ZoneInfo("Asia/Kolkata")
-MARKET_OPEN = time(9, 15)
-MARKET_CLOSE = time(15, 30)
 
 DEFAULT_FNO_TICKERS: List[str] = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "ICICIBANK.NS", "INFY.NS",
@@ -137,7 +136,7 @@ PAID_FNO_PERIODS = {"5m":"1mo","10m":"1mo","15m":"1mo","30m":"30d","1h":"30d","4
 
 def _resample_nse_intraday(df: pd.DataFrame, minutes: int, source_minutes: Optional[int] = None,
                            completed_as_of: Optional[pd.Timestamp] = None) -> pd.DataFrame:
-    """Aggregate by NSE 09:15 buckets without a Python loop per session.
+    """Aggregate from each NSE session open, including special trading days.
 
     For scanner-only aggregates, require the source candles through the end of
     the bucket. A delayed feed must not turn a partial bucket into a signal.
@@ -146,22 +145,29 @@ def _resample_nse_intraday(df: pd.DataFrame, minutes: int, source_minutes: Optio
     cols = ["Open", "High", "Low", "Close", "Volume"]
     if df is None or df.empty:
         return pd.DataFrame(columns=cols)
-    work = df if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None and list(df.columns) == cols else _normalize_single_ohlcv(df)
+    if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is None:
+        df = df.copy()
+        df.index = scanner_engine._as_ist(df.index)
+    work = df if isinstance(df.index, pd.DatetimeIndex) and list(df.columns) == cols else _normalize_single_ohlcv(df)
     if work.empty:
         return work
-    idx = work.index.tz_convert(IST)
-    elapsed = idx.hour * 60 + idx.minute - 555
-    valid = (elapsed >= 0) & (elapsed < 375)
-    work = work.loc[valid]
+    idx = scanner_engine._as_ist(work.index)
+    start, session_end = nse.bounds(idx)
+    elapsed = idx - start
+    valid = (idx >= start) & (idx < session_end) & ~idx.duplicated(keep="last")
+    if source_minutes is not None:
+        valid &= elapsed % pd.Timedelta(minutes=source_minutes) == pd.Timedelta(0)
+    work = work.loc[valid].copy()
+    if work.empty:
+        return work
     idx = idx[valid]
-    elapsed = elapsed[valid]
-    if work.empty:
-        return work
     work.index = idx
-    bucket = idx.normalize() + pd.to_timedelta(555 + (elapsed // minutes) * minutes, unit="min")
+    width = pd.Timedelta(minutes=minutes)
+    bucket = start[valid] + (elapsed[valid] // width) * width
     if completed_as_of is not None and source_minutes is not None:
+        completed_as_of = nse.as_ist(completed_as_of)
+        session_end = session_end[valid]
         source_end = idx + pd.Timedelta(minutes=source_minutes)
-        session_end = idx.normalize() + pd.Timedelta(hours=15, minutes=30)
         source_end = source_end.where(source_end <= session_end, session_end)
         good = source_end <= completed_as_of
         work, idx, bucket, source_end = work.loc[good], idx[good], bucket[good], source_end[good]
@@ -175,7 +181,7 @@ def _resample_nse_intraday(df: pd.DataFrame, minutes: int, source_minutes: Optio
         last_source = pd.Series(source_end, index=bucket).groupby(level=0).max().reindex(bars.index)
         count = pd.Series(1, index=bucket).groupby(level=0).sum().reindex(bars.index)
         end = bars.index + pd.Timedelta(minutes=minutes)
-        session_end = bars.index.normalize() + pd.Timedelta(hours=15, minutes=30)
+        _, session_end = nse.bounds(bars.index)
         end = end.where(end <= session_end, session_end)
         expected_count = np.ceil((end - bars.index) / pd.Timedelta(minutes=source_minutes))
         bars = bars.loc[(end <= completed_as_of) & (last_source.to_numpy() >= end.to_numpy()) & (count.to_numpy() >= expected_count)]
@@ -619,7 +625,7 @@ def _recover_daily_from_angel(tickers, period, cutoff, expected):
         # Three in-flight requests maximum; the existing Angel client keeps its
         # global 0.4-second request spacing. Bound request starts, not network time.
         market_now = pd.Timestamp.now(tz=IST)
-        market_active = market_now.weekday() < 5 and MARKET_OPEN <= market_now.time() < MARKET_CLOSE
+        market_active = nse.is_market_open(market_now)
         recovery_budget = 12 if market_active else 120
         with ThreadPoolExecutor(max_workers=3) as pool:
             for i in range(0, len(tickers), 3):
@@ -702,9 +708,9 @@ _YAHOO_SESSION_MAX_BYTES = 24 * 1024 * 1024
 
 def _yahoo_session_history(tickers, interval, period, batch_size, cutoff, expected):
     logger = logging.getLogger('imt.market_data')
-    day = pd.Timestamp(cutoff).normalize()
+    day = nse.as_ist(cutoff).normalize()
     # Before the first close / after the session, use original full fetch.
-    if (expected.normalize() != day or not (MARKET_OPEN <= pd.Timestamp(cutoff).time() < MARKET_CLOSE)
+    if (expected.normalize() != day or not nse.is_market_open(cutoff)
             or os.environ.get('IMT_INCREMENTAL_YAHOO', '1') == '0'):
         return fetch_batch_ohlcv(tickers, interval, period, batch_size, _prefer_angel=False)
     with _CLOSED_CACHE_LOCK:
@@ -730,8 +736,8 @@ def _yahoo_session_history(tickers, interval, period, batch_size, cutoff, expect
             old_today = scanner_engine.completed_bars(old_today, interval, cutoff)
             # Missing historical prefix, latest source candle or any source bar
             # in the current session => full history fallback, not fake OHLCV.
-            start = day + pd.Timedelta(hours=9, minutes=15)
-            grid = pd.date_range(start, expected - pd.Timedelta(minutes=scanner_engine.INTRADAY_TFS[interval]),
+            start, _ = nse.session(day.date())
+            grid = pd.date_range(start, expected, inclusive="left",
                                  freq=f'{scanner_engine.INTRADAY_TFS[interval]}min')
             if (today.empty or len(grid) == 0 or not grid.isin(today.index).all()
                     or not old_today.index.isin(today.index).all()
@@ -764,7 +770,7 @@ def _yahoo_session_history(tickers, interval, period, batch_size, cutoff, expect
 def _scan_batch_ohlcv(tickers, interval, period, batch_size=40, *, completed_only=False, cutoff=None, cache_namespace=None):
     now = pd.Timestamp.now(tz=IST)
     cutoff = now if cutoff is None else cutoff
-    active = now.weekday() < 5 and MARKET_OPEN <= now.time() < MARKET_CLOSE
+    active = nse.is_market_open(now)
     if active and not completed_only:
         return fetch_batch_ohlcv(tickers, interval, period, batch_size)
     tf = {"1wk":"1w", "60m":"1h"}.get(interval, interval)
@@ -881,6 +887,9 @@ def _scan_batch_ohlcv(tickers, interval, period, batch_size=40, *, completed_onl
                       if (bars := _verified_completed_history(df, tf, cutoff, expected)) is not None}
         else:
             result = {t: scanner_engine.completed_bars(df, tf, cutoff) for t, df in result.items()}
+    elif not active and tf == "1d":
+        # Legacy index snapshots can use live data during a session only.
+        result = {t: scanner_engine.completed_bars(df, tf, cutoff) for t, df in result.items()}
     logging.getLogger("imt.market_data").warning("History cache %s: reused %d/%d, requested %d", interval, len(tickers)-len(missing), len(tickers), len(requested))
     return {t: result[t] for t in tickers if t in result}
 
@@ -893,29 +902,15 @@ def _prepare_live_intraday_bars(
     if df is None or df.empty:
         return pd.DataFrame()
 
-    now_ist = now_ist or datetime.now(IST)
-    session_df = df.between_time(MARKET_OPEN, MARKET_CLOSE, inclusive="both")
-    if session_df.empty:
-        session_df = df.copy()
-
-    today_str = now_ist.strftime("%Y-%m-%d")
-    today_bars = session_df[session_df.index.strftime("%Y-%m-%d") == today_str]
-
-    if not today_bars.empty and now_ist.weekday() < 5:
-        if now_ist.time() < MARKET_CLOSE:
-            eligible = today_bars[today_bars.index.time <= now_ist.time()]
-            if not eligible.empty:
-                return eligible.tail(1)
-        return today_bars.tail(1)
-
+    now = nse.as_ist(now_ist)
+    idx = scanner_engine._as_ist(df.index)
+    starts, closes = nse.bounds(idx)
+    valid = (idx >= starts) & (idx < closes) & (idx <= now)
     if not include_fallback:
-        return pd.DataFrame()
-
-    latest_date = session_df.index[-1].strftime("%Y-%m-%d")
-    latest_session_bars = session_df[session_df.index.strftime("%Y-%m-%d") == latest_date]
-    if latest_session_bars.empty:
-        return session_df.tail(1)
-    return latest_session_bars.tail(1)
+        valid &= idx.normalize() == now.normalize()
+    else:
+        valid &= idx >= nse.previous_close(now.date()).normalize()
+    return df.loc[valid].sort_index().tail(1)
 
 
 def _compute_pattern_signals(
@@ -2282,12 +2277,11 @@ def _latest_completed_candle_stats(df: pd.DataFrame, timeframe: str,
 _FINAL_DISPLAY_CLOSES = {}
 _FINAL_DISPLAY_RETRY = {}
 _FINAL_DISPLAY_LOCK = threading.RLock()
-_FINAL_DISPLAY_READY = pd.Timedelta(hours=15, minutes=45)
 
 
 def _final_display_target(target, timeframe):
     return (target is not None and timeframe in scanner_engine.INTRADAY_TFS
-            and target == target.normalize() + pd.Timedelta(hours=15, minutes=30))
+            and (window := nse.session(target.date())) is not None and target == window[1])
 
 
 def _final_display_daily_closes(tickers, target, now):
@@ -2298,7 +2292,7 @@ def _final_display_daily_closes(tickers, target, now):
     No prices from previous dates, LTP or adjusted-close fallback.
     """
     day = target.normalize()
-    if now < day + _FINAL_DISPLAY_READY:
+    if nse.as_ist(now) < target + nse.PUBLICATION_DELAY:
         return {}
     date_key = day.date().isoformat()
     tickers = tuple(dict.fromkeys(tickers))
@@ -2354,7 +2348,7 @@ def _selected_candle_move(df, timeframe: str, now: pd.Timestamp, *, daily_close=
     ends = scanner_engine.candle_end_times(idx, timeframe)
     match = ends == target
     if timeframe in scanner_engine.INTRADAY_TFS:
-        session_start = target.normalize() + pd.Timedelta(hours=9, minutes=15)
+        session_start, _ = nse.session(target.date())
         width = pd.Timedelta(minutes=scanner_engine.INTRADAY_TFS[timeframe])
         start = session_start + ((target - session_start - pd.Timedelta(nanoseconds=1)) // width) * width
         match &= idx == start
@@ -2693,7 +2687,7 @@ def _schedule_fno_precompute(tickers, interval, **kwargs):
     """
     global _WARM_SELECTION, _WARM_THREAD, _WARM_LAST_ATTEMPT
     now = pd.Timestamp.now(tz=IST)
-    if not (now.weekday() < 5 and MARKET_OPEN <= now.time() < MARKET_CLOSE):
+    if not nse.is_market_open(now):
         return
     boundary = scanner_engine.expected_completed_end(interval, now)
     with _WARM_LOCK:
@@ -2721,7 +2715,7 @@ def _fno_precompute_loop():
             if boundary is None:
                 time_module.sleep(5)
                 continue
-            active = now.weekday() < 5 and MARKET_OPEN <= now.time() < MARKET_CLOSE
+            active = nse.is_market_open(now)
             if not active:
                 return
             key = _ready_key(tickers, interval, str(boundary), kwargs)
@@ -2773,7 +2767,7 @@ def _scan_custom_universe(tickers_tuple: Tuple[str, ...], interval: str = "1d", 
         now = pd.Timestamp.now(tz=IST)
         boundary = scanner_engine.expected_completed_end(interval, now)
         key = str(boundary) if boundary is not None else str(now.floor("min"))
-        active = now.weekday() < 5 and MARKET_OPEN <= now.time() < MARKET_CLOSE
+        active = nse.is_market_open(now)
         if active:
             hit = _warm_lookup(tickers_tuple, interval, key, kwargs)
             if hit is not None:
@@ -3466,6 +3460,19 @@ def run_scheduled_market_rank(tickers, timeframe, cutoff):
     return result
 
 
+def _show_market_rank_pending(current):
+    target = _scan_candle_label(current.get("target"))
+    phase = current.get("phase", "queued")
+    if phase in {"error", "unavailable"}:
+        st.warning(f"Verified candle data unavailable for {target}. Automatic retry scheduled.")
+    elif phase == "running":
+        st.info(f"Fetching completed-candle prices for {target}. Ranking is being calculated.")
+    elif phase == "restoring":
+        st.info(f"Checking saved ranking for {target}.")
+    else:
+        st.info(f"Ranking queued for {target}. No stock selection is required.")
+
+
 def _render_ranked_fno_market():
     """Default subscribed market-data view: no manual stock selection needed."""
     from market_data_service import get_service,market_rank_job
@@ -3497,7 +3504,7 @@ def _render_ranked_fno_market():
         frame=current["frame"]
         if frame is None:
             service.request([job],priority=False)
-            st.info("Preparing completed-candle rankings automatically. No stock selection is required.")
+            _show_market_rank_pending(current)
             return
         boundary=current["boundary"]
         latest=boundary==current["target"]
@@ -3597,7 +3604,7 @@ def _render_ranked_investment_market():
         frame=current["frame"]
         if frame is None:
             service.request([job],priority=False)
-            st.info("Preparing completed-candle rankings automatically.")
+            _show_market_rank_pending(current)
             return
         boundary=current["boundary"]
         latest=boundary==current["target"]

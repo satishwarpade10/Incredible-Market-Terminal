@@ -64,11 +64,9 @@ _NSE_CM = 1                 # exchangeType for NSE cash segment (stocks and NSE 
 
 
 def is_market_open(now: Optional[pd.Timestamp] = None) -> bool:
-    """Mon-Fri 09:15-15:30 IST. Does not know exchange holidays."""
-    now = now if now is not None else pd.Timestamp.now(tz=IST)
-    if now.weekday() >= 5:
-        return False
-    return dtime(9, 15) <= now.time() <= dtime(15, 30)
+    """Use the same verified cash-session calendar as completed-candle scans."""
+    import nse_calendar as nse
+    return nse.is_market_open(now)
 
 
 def _valid_trade_ts(raw, now=None):
