@@ -208,6 +208,48 @@ class PremiumTests(unittest.TestCase):
         self.assertEqual(fetch.call_count,11)
         self.assertEqual(len(w.snapshot("1d",names,now+pd.Timedelta(minutes=5))[1]),11)
 
+    def test_review_recovers_after_two_provider_failures_without_restart(self):
+        daily=cash_frame(DAY,[row("TEST.NS",prev=1000,prevday="2026-12-23")])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog={"TEST.NS":[contract()]})
+        fetch=Mock(side_effect=[None,None,daily_option()])
+        w=p.PremiumCandleWorker();now=T("2026-12-26 15:00")
+        args=(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf=="1d" else None,fetch,threading.RLock())
+        w.step(*args,now)
+        self.assertEqual(w.snapshot("1d",daily.Symbol,now)[2]["pending"],1)
+        w.step(*args,now+pd.Timedelta(minutes=1));self.assertEqual(fetch.call_count,1)
+        w.step(*args,now+pd.Timedelta(minutes=5))
+        self.assertEqual(w.snapshot("1d",daily.Symbol,now)[2]["unavailable"],1)
+        self.assertTrue(w.snapshot("1d",daily.Symbol,now)[1].empty)
+        w.step(*args,now+pd.Timedelta(minutes=19));self.assertEqual(fetch.call_count,2)
+        w.step(*args,now+pd.Timedelta(minutes=20))
+        self.assertEqual(fetch.call_count,3)
+        self.assertEqual(w.snapshot("1d",daily.Symbol,now)[1].Stock.tolist(),["TEST"])
+        self.assertEqual(w.snapshot("1d",daily.Symbol,now)[2]["unavailable"],0)
+        w.step(*args,now+pd.Timedelta(minutes=40));self.assertEqual(fetch.call_count,3)
+
+    def test_live_retries_once_within_completed_candle_window(self):
+        now=END+pd.Timedelta(seconds=5);prev=n.previous_close(END.date())
+        daily=cash_frame(prev,[row("TEST.NS",close=1000,session=str(prev.date()))])
+        current=cash_frame(END,[row("TEST.NS",close=1040)])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=END.date(),catalog={"TEST.NS":[contract()]})
+        fetch=Mock(side_effect=[None,sample()])
+        w=p.PremiumCandleWorker();args=(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf=="1d" else current if tf=="5m" else None,fetch,threading.RLock())
+        w.step(*args,now)
+        w.step(*args,now+pd.Timedelta(seconds=30));self.assertEqual(fetch.call_count,1)
+        w.step(*args,now+pd.Timedelta(seconds=45));self.assertEqual(fetch.call_count,2)
+        self.assertEqual(w.snapshot("5m",daily.Symbol,now+pd.Timedelta(seconds=45))[1].Stock.tolist(),["TEST"])
+        self.assertTrue(w.snapshot("5m",daily.Symbol,END+pd.Timedelta(seconds=151))[1].empty)
+
+    def test_exact_bar_insufficient_history_stays_unranked_and_not_refetched(self):
+        daily=cash_frame(DAY,[row("TEST.NS",prev=1000,prevday="2026-12-23")])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog={"TEST.NS":[contract()]})
+        fetch=Mock(return_value=daily_option().tail(2));w=p.PremiumCandleWorker()
+        now=T("2026-12-26 15:00");args=(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf=="1d" else None,fetch,threading.RLock())
+        w.step(*args,now);w.step(*args,now+pd.Timedelta(hours=2))
+        self.assertEqual(fetch.call_count,1)
+        self.assertEqual(w.snapshot("1d",daily.Symbol,now)[2]["unavailable"],1)
+        self.assertTrue(w.snapshot("1d",daily.Symbol,now)[1].empty)
+
     def test_nfo_provider_uses_token_and_interval(self):
         tree=ast.parse(Path(__file__).with_name("angel_data.py").read_text())
         funcs=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in ("fetch_option_reference_candles","_to_frame")]

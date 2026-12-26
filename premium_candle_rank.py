@@ -21,6 +21,9 @@ SUPPORTED=(*MINUTES,"1d")
 COLS=["Open","High","Low","Close","Volume"]
 MAX_PER_5M=8 # shared with the existing conservative provider throttle
 MAX_AGE=150 # intraday results must still be timely
+LIVE_RETRY_SECONDS=45
+REVIEW_RETRY_SECONDS=300
+MAX_REVIEW_BACKOFF=3600
 TOLERANCE=.01
 STOCK_COLUMNS=["Rank","Stock","Direction","Timeframe"]
 
@@ -303,13 +306,33 @@ class PremiumCandleWorker:
             if not candidates:continue
             catalog=self._catalog(pilot,loader,allowed,target.date(),now)
             if not catalog:continue
-            for ticker,direction,cs,anchor in candidates:
+            # New candidates precede retryable provider misses, preserving
+            # the shared budget for securities that have not yet been checked.
+            with self.lock:
+                queue=sorted(candidates,key=lambda x: x[0] in old.get("miss",{}))
+            live=tf!="1d" and nse.is_market_open(now)
+            for ticker,direction,cs,anchor in queue:
                 if self.calls>=MAX_PER_5M:return
                 with self.lock:
-                    if ticker in old["checked"] or old.get("miss",{}).get(ticker,(None,0))[0]==base:continue
+                    miss=old.get("miss",{}).get(ticker)
+                    checked=old["checked"].get(ticker)
+                    if checked is not None and (checked!="unavailable" or miss is None):continue
+                    if miss:
+                        last,count=miss
+                        if live:
+                            # One retry within the fresh window. Never carry an
+                            # intraday signal past its existing timeliness gate.
+                            if count>=2:continue
+                            wait=LIVE_RETRY_SECONDS
+                        else:
+                            wait=(REVIEW_RETRY_SECONDS if count==1 else
+                                  min(MAX_REVIEW_BACKOFF,900*2**min(count-2,2)))
+                        if (now-last).total_seconds()<wait:continue
                 c=reference_contract(catalog.get(ticker,()),anchor,"CE" if direction=="LONG" else "PE",target.date())
                 if c is None or c.expiry<now.date():
-                    with self.lock:old["checked"][ticker]="unavailable"
+                    with self.lock:
+                        old["checked"][ticker]="unavailable"
+                        old.get("miss",{}).pop(ticker,None)
                     continue
                 if not scan_lock.acquire(blocking=False):return
                 try:
@@ -322,12 +345,20 @@ class PremiumCandleWorker:
                 with self.lock:
                     # A valid but weak candle must not be called missing.
                     agg=aggregate(data,tf,target)
-                    if not _exact(agg,tf,target) or len(agg)<9 or len(_slot_history(agg,tf))<(8 if tf=="1d" else 3):
-                        # No stale substitute; retry a transient miss once on a later 5m bucket.
-                        attempts=old.setdefault("miss",{});last,count=attempts.get(ticker,(None,0))
-                        if last!=base:attempts[ticker]=(base,count+1)
-                        if attempts[ticker][1]>=2:old["checked"][ticker]="unavailable"
+                    if not _exact(agg,tf,target):
+                        # A provider timeout, cooldown or delayed bar is not a
+                        # permanent rejection. Keep it unranked and retry with
+                        # bounded backoff until the exact candle can be verified.
+                        attempts=old.setdefault("miss",{});_,count=attempts.get(ticker,(None,0))
+                        attempts[ticker]=(now,count+1)
+                        if count+1>=2:old["checked"][ticker]="unavailable"
+                    elif len(agg)<9 or len(_slot_history(agg,tf))<(8 if tf=="1d" else 3):
+                        # Exact bar but insufficient contract history. Do not
+                        # repeatedly query the same historical data or weaken the gate.
+                        old["checked"][ticker]="unavailable"
+                        old.get("miss",{}).pop(ticker,None)
                     else:
+                        old.get("miss",{}).pop(ticker,None)
                         old["checked"][ticker]="qualified" if row else "weak"
                         if row:
                             row["_score"]=round(.65*row["_score"]+.35*cs,2)
