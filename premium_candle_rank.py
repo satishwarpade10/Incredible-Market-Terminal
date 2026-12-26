@@ -245,6 +245,7 @@ class PremiumCandleWorker:
         self.lock=threading.RLock();self.thread=None;self.views={};self.want={}
         self.base=None;self.calls=0;self.catalog={};self.catalog_day=None;self.last_load=0
         self.shadow_last=0;self.shadow_log=0
+        self.shadow_flush=0;self.shadow_prune=None;self.shadow_base=None;self.shadow_cursor=0
     def request(self,tf):
         if tf in SUPPORTED:
             with self.lock:self.want[tf]=time.monotonic()
@@ -277,6 +278,63 @@ class PremiumCandleWorker:
         if time.monotonic()-self.shadow_log>=60:
             self.shadow_log=time.monotonic()
             LOG.warning("NFO WebSocket shadow coverage %s",SHADOW.status(now.timestamp()))
+
+    def _shadow_capture(self,now):
+        from nfo_ws_candles import enabled,SHADOW
+        if not enabled():return
+        from nfo_shadow_store import configured_store
+        if time.monotonic()-self.shadow_flush<60:return
+        self.shadow_flush=time.monotonic()
+        store=configured_store()
+        if store is None:return
+        if self.shadow_prune!=now.date():
+            store.prune(now);self.shadow_prune=now.date()
+        snapshots=SHADOW.snapshots(now)
+        if snapshots:store.observed(snapshots,now,now)
+        stats=store.parity(now.date(),now)
+        LOG.warning("NFO durable shadow comparison %s",stats)
+
+    def _shadow_record(self,c,data,tf,target,now):
+        from nfo_ws_candles import enabled,SHADOW
+        if not enabled():return
+        if tf!="1d":SHADOW.compare_history(c,data,target)
+        from nfo_shadow_store import configured_store
+        store=configured_store()
+        if store is None:return
+        # Store only true broker history. The cache is private research; even
+        # when a completed candle is recovered, it cannot change customer rank.
+        source="1d" if tf=="1d" else "5m"
+        store.broker(c,source,data,target,now)
+        recovered=store.history(c,source,target,now)
+        agg=aggregate(recovered,tf,target)
+        if _exact(agg,tf,target):
+            LOG.info("NFO private history coverage %s %s same_slot=%s",
+                     c.ticker,tf,len(_slot_history(agg,tf)))
+    
+    def _shadow_sample(self,fetch,scan_lock,now):
+        """One explicit-scope comparison per 5m slot, only after ranking work.
+        No extra quota pool, no unscheduled calls when disabled/unscoped.
+        """
+        from nfo_ws_candles import enabled,SHADOW
+        import os
+        if not enabled() or not os.environ.get("IMT_NFO_WS_SHADOW_SYMBOLS","").strip():return
+        if self.calls>=MAX_PER_5M or not nse.is_market_open(now):return
+        target=nse.expected_end("5m",now,MINUTES)
+        if target is None or target.date()!=now.date() or not _timely("5m",target,now):return
+        if target==self.shadow_base:return
+        contracts=SHADOW.contracts()
+        if not contracts:return
+        if not scan_lock.acquire(blocking=False):return
+        try:
+            self.shadow_base=target;self.calls+=1
+            c=contracts[self.shadow_cursor%len(contracts)]
+            self.shadow_cursor+=1
+            data=fetch(c,target,"5m")
+        except Exception:
+            LOG.exception("NFO bounded shadow sample unavailable");return
+        finally:scan_lock.release()
+        try:self._shadow_record(c,data,"5m",target,max(now,nse.as_ist()))
+        except Exception:LOG.exception("NFO shadow sample record failed")
 
     def step(self,pilot,loader,allowed,read_cash,fetch,scan_lock,now=None):
         now=nse.as_ist(now);base=now.floor("5min")
@@ -363,12 +421,9 @@ class PremiumCandleWorker:
                 except Exception:
                     LOG.exception("NFO reference lookup failed");data=None
                 finally:scan_lock.release()
-                # Compare broker 5m constituent data, not daily bars. No customer-facing substitution.
-                if tf!="1d":
-                    try:
-                        from nfo_ws_candles import enabled, SHADOW
-                        if enabled():SHADOW.compare_history(c,data,target)
-                    except Exception:LOG.exception("NFO shadow comparison failed")
+                # Isolated research persistence and exact constituent-bar comparison.
+                try:self._shadow_record(c,data,tf,target,max(now,nse.as_ist()))
+                except Exception:LOG.exception("NFO shadow comparison failed")
                 row=observation(data,c,anchor,tf,target)
                 with self.lock:
                     # A valid but weak candle must not be called missing.
@@ -393,6 +448,8 @@ class PremiumCandleWorker:
                             old["rows"][ticker]=row
                     old["pending"]=len(old["qualified"]-set(old["checked"]))
                 if self.thread and self.thread.is_alive() and tf!="1d" and not _timely(tf,target,nse.as_ist()):break
+        try:self._shadow_sample(fetch,scan_lock,now)
+        except Exception:LOG.exception("NFO shadow sample unavailable; ranking unchanged")
     def snapshot(self,tf,tickers,now=None):
         now=nse.as_ist(now);target=nse.expected_end(tf,now,MINUTES);allowed=set(tickers)
         with self.lock:
@@ -410,6 +467,9 @@ class PremiumCandleWorker:
             while True:
                 try:self.step(pilot,loader,allowed,read_cash,fetch,scan_lock)
                 except Exception:LOG.exception("Strict premium worker failed; cash rankings unaffected")
+                # Flush after all ranking work (including early budget returns).
+                try:self._shadow_capture(nse.as_ist())
+                except Exception:LOG.exception("NFO shadow persistence unavailable; ranking unchanged")
                 time.sleep(5)
         self.thread=threading.Thread(target=run,daemon=True,name="imt-nfo-strict-candles");self.thread.start()
 

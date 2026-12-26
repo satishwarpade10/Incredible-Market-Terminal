@@ -189,6 +189,24 @@ class Collector:
         d.attrs["source"]="nfo_websocket_shadow"
         return d
 
+    def snapshots(self,cutoff):
+        """Copy complete observations and invalidated slots under the tape lock.
+        Disk I/O belongs to the worker, never to the per-tick callback.
+        """
+        cutoff=nse.as_ist(cutoff)
+        with self.lock:
+            if self.day!=cutoff.date():return []
+            captured=[(t.contract,t.completed(cutoff.timestamp()),tuple(t.bad))
+                      for t in self.tapes.values()]
+        out=[]
+        for c,rows,bad in captured:
+            idx=pd.DatetimeIndex(pd.to_datetime(sorted(rows),unit="s",utc=True)).tz_convert(nse.IST)
+            out.append((c,pd.DataFrame([rows[k] for k in sorted(rows)],index=idx,columns=COLS),bad))
+        return out
+
+    def contracts(self):
+        with self.lock:return [t.contract for t in self.tapes.values()]
+
     def compare_history(self,contract,historical,cutoff):
         """Track exact broker agreement by bar, never alter broker or ranking."""
         if historical is None or historical.empty or not set(COLS)<=set(historical):return
