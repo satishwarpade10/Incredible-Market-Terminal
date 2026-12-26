@@ -1373,3 +1373,26 @@ def backtest_entries(df: pd.DataFrame, tf: str, min_score: float = MIN_SCORE,
 #  * New columns: ScanSector, SecContextStatus, SecDayMovePct, SecBarMovePct, SecBreadthPct,
 #    StockVsSecDayPct, VwapRelPct, DayRangePosPct, SecScoreAdj.
 
+
+# ---- independent institutional-style shadow research; original ranking unchanged ----
+def institutional_observation(df, tf, cutoff, *, investment=False, sector_ctx=None):
+    """Strict latest completed candle, same boundary as the scheduled scanner."""
+    from institutional_quant import trading_observation, investment_observation
+    if df is None or df.empty or (investment and tf != "1d"):
+        return None
+    try:
+        d = completed_bars(df, tf, cutoff)
+        expected = expected_completed_end(tf, cutoff)
+        if d.empty or expected is None or candle_end_times(d.index[-1:], tf)[0] != expected:
+            return None
+        if not d.index.is_monotonic_increasing or d.index.has_duplicates:
+            return None
+        # At most 21 sessions for same-slot baseline; avoid duplicating long histories.
+        if tf in INTRADAY_TFS:
+            days = _as_ist(d.index).normalize()
+            d = d.loc[days >= days.unique()[-min(21,len(days.unique()))]]
+        else:
+            d = d.tail(127 if investment else 21)
+        return investment_observation(d) if investment else trading_observation(d, tf, sector_ctx)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None

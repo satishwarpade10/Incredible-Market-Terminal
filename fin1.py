@@ -2921,8 +2921,32 @@ def _scan_custom_universe_core(
         except Exception:
             logging.getLogger("imt.market_data").exception("Sector context unavailable; scoring without it")
             sector_ctx_map = {}
+    # Independent full-universe research, on existing data only. Private attrs,
+    # not a replacement for model ranks or customer factual rankings.
+    quant_enabled = source_tag in {"paid_fno_intraday", "paid_fno_positional", "paid_swing_scanner", "paid_investment_scanner"}
+    quant_investment = source_tag == "paid_investment_scanner"
+    quant_rows = []
+    quant_missing = set(missing_or_stale)
+    def quant_meta():
+        if not quant_enabled:
+            return {}
+        from institutional_quant import rank_trading, rank_investment
+        ranked = rank_investment(quant_rows) if quant_investment else rank_trading(quant_rows)
+        return {"imt_institutional_shadow": {"boundary": str(expected), "timeframe": interval,
+            "mode": "investment" if quant_investment else "trading",
+            "universe": len(set(tickers_tuple)), "evaluated": len(quant_rows),
+            "missing_or_insufficient": len(set(tickers_tuple)-{r["ticker"] for r in quant_rows}),
+            "rows": ranked}}
     for tkr in list(ohlcv_map):
         df = ohlcv_map.pop(tkr)  # free each processed frame rather than retaining the whole universe
+        if quant_enabled and tkr not in quant_missing:
+            try:
+                q = scanner_engine.institutional_observation(df, interval, scan_cutoff,
+                            investment=quant_investment, sector_ctx=sector_ctx_map.get(tkr))
+                if q is not None:
+                    quant_rows.append({"ticker": tkr, **q})
+            except Exception:
+                logging.getLogger("imt.market_data").exception("Institutional shadow unavailable for %s", tkr)
         if tkr in unavailable:
             continue  # do not mix older symbol candles into a new daily scan
         if use_new:
@@ -3049,6 +3073,7 @@ def _scan_custom_universe_core(
                            imt_missing_or_stale=missing_or_stale, imt_universe_size=len(set(tickers_tuple)))
         if movement_meta is not None:
             empty.attrs["imt_display_candle_move"] = movement_meta
+        empty.attrs.update(quant_meta())
         return empty
     sort_col = f"Ret_{lookback_days}d_Pct" if legacy_snapshot else "MomentumReturnPct"
     result = pd.DataFrame(rows)
@@ -3080,6 +3105,7 @@ def _scan_custom_universe_core(
                         imt_missing_or_stale=missing_or_stale, imt_universe_size=len(set(tickers_tuple)))
     if movement_meta is not None:
         result.attrs["imt_display_candle_move"] = movement_meta
+    result.attrs.update(quant_meta())
     return _refresh_result_status(result)
 
 
@@ -4057,6 +4083,30 @@ def _private_render_daily_scanner_tab() -> None:
         )
 
 
+def _render_institutional_shadow(df):
+    """Admin only. Never show private formula/attributes in subscriber projections."""
+    if not _verified_private_admin() or df is None:
+        return
+    q = df.attrs.get("imt_institutional_shadow")
+    with st.expander("Institutional-style quant research (experimental)"):
+        if not isinstance(q, dict):
+            st.info("Research results will appear after the next verified scheduled scan.")
+            return
+        expected = scanner_engine.expected_completed_end(q.get("timeframe"), pd.Timestamp.now(tz=IST))
+        try:
+            fresh = expected is not None and pd.Timestamp(q.get("boundary")) == expected
+        except (TypeError, ValueError):
+            fresh = False
+        st.caption(f"{q['timeframe']} · {q['boundary']} · {'current completed boundary' if fresh else 'older / unverified boundary'} · {q['evaluated']}/{q['universe']} evaluated")
+        st.caption("Independent shadow ranking. Existing scanner priority is unchanged. Price/volume proxies are not FII/DII trades, actual turnover, option liquidity or guaranteed returns.")
+        if q.get("mode") == "investment":
+            st.caption("Price-only risk-adjusted momentum, volatility, drawdown and liquidity. No fundamental quality/value or confirmed corporate-action adjustment; minimum 10 eligible stocks.")
+        if not q.get("rows"):
+            st.info("No qualifying observations or insufficient verified history.")
+            return
+        st.dataframe(pd.DataFrame(q["rows"]).set_index("rank"), width="stretch")
+
+
 def _private_render_paid_fno_and_index_tab() -> None:
     if not _verified_live_research("fno_index"):
         st.warning("Verified research access required.")
@@ -4200,6 +4250,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
     if admin:
         with st.expander("About precision ranking"):
             st.caption("Ranking uses technical, sector-relative, scanned-universe sector breadth, news and available option-chain evidence. Breadth covers the scanned universe only. Missing data is marked unavailable; the score is not a profit probability.")
+    _render_institutional_shadow(fno_df)
     if fno_df is not None and not fno_df.empty:
         if admin:
             st.markdown(f"**All ranked F&O candidates ({len(fno_df)})**")
@@ -4270,6 +4321,7 @@ def _private_render_paid_swing_trading_tab() -> None:
     df = _read_paid_daily_prepared(service, job, "paid_swing_df", module_key="swing", priority=bool(changed or clicked))
     if df is None:
         return
+    _render_institutional_shadow(df)
     if df.empty:
         st.warning("No matching swing setups. Adjust the filters to explore more stocks." if admin else "No matching stocks in the latest available results.")
         return
@@ -4338,6 +4390,7 @@ def _private_render_paid_investment_tab() -> None:
     df = _read_paid_daily_prepared(service, job, "paid_inv_df", module_key="investment", priority=bool(changed or clicked))
     if df is None:
         return
+    _render_institutional_shadow(df)
     if df.empty:
         st.warning("No investment stocks matched the 200-DMA filter right now." if admin else "No matching stocks in the latest available results.")
         return
