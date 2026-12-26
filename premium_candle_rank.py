@@ -424,6 +424,19 @@ class PremiumCandleWorker:
                 # Isolated research persistence and exact constituent-bar comparison.
                 try:self._shadow_record(c,data,tf,target,max(now,nse.as_ist()))
                 except Exception:LOG.exception("NFO shadow comparison failed")
+                # Optional licensed exchange-final DAILY history. Existing live
+                # or cash sources are never overwritten; shadow stays rank-neutral.
+                archive_retry=False
+                if tf=="1d":
+                    try:
+                        from nse_fo_bhavcopy import resolve, configured, mode
+                        if configured():
+                            b=aggregate(data,tf,target)
+                            broker_complete=(_exact(b,tf,target) and len(b)>=9 and len(_slot_history(b,tf))>=8)
+                            data,archive_reason,archive_used=resolve(c,target,now,data,broker_complete)
+                            archive_retry=(mode()=="rank" and not broker_complete and not archive_used)
+                            if archive_used:LOG.warning("NFO verified exchange daily fallback %s %s",ticker,target)
+                    except Exception:LOG.exception("NSE daily archive fallback unavailable")
                 row=observation(data,c,anchor,tf,target)
                 with self.lock:
                     # A valid but weak candle must not be called missing.
@@ -436,10 +449,14 @@ class PremiumCandleWorker:
                         attempts[ticker]=(now,count+1)
                         if count+1>=2:old["checked"][ticker]="unavailable"
                     elif len(agg)<9 or len(_slot_history(agg,tf))<(8 if tf=="1d" else 3):
-                        # Exact bar but insufficient contract history. Do not
-                        # repeatedly query the same historical data or weaken the gate.
+                        # With approved archive fallback, incomplete history may
+                        # become available later; keep it unranked and retry.
                         old["checked"][ticker]="unavailable"
-                        old.get("miss",{}).pop(ticker,None)
+                        if archive_retry:
+                            attempts=old.setdefault("miss",{});_,count=attempts.get(ticker,(None,0))
+                            attempts[ticker]=(now,count+1)
+                        else:
+                            old.get("miss",{}).pop(ticker,None)
                     else:
                         old.get("miss",{}).pop(ticker,None)
                         old["checked"][ticker]="qualified" if row else "weak"
