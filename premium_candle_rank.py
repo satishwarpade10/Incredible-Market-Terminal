@@ -244,6 +244,7 @@ class PremiumCandleWorker:
     def __init__(self):
         self.lock=threading.RLock();self.thread=None;self.views={};self.want={}
         self.base=None;self.calls=0;self.catalog={};self.catalog_day=None;self.last_load=0
+        self.shadow_last=0;self.shadow_log=0
     def request(self,tf):
         if tf in SUPPORTED:
             with self.lock:self.want[tf]=time.monotonic()
@@ -258,12 +259,33 @@ class PremiumCandleWorker:
             if catalog:self.catalog=catalog;self.catalog_day=day
         except Exception:LOG.exception("Strict premium instrument master unavailable")
         return self.catalog if self.catalog_day==day else {}
+    def _shadow_step(self,pilot,loader,allowed,daily,now):
+        # Explicit research switch. Never changes any customer rank or REST budget.
+        from nfo_ws_candles import enabled, reference_plan, SHADOW
+        if not enabled():return
+        window=nse.session(now.date())
+        if not window or not window[0]-pd.Timedelta(minutes=10)<=now<window[1]:return
+        if time.monotonic()-self.shadow_last<15:return
+        self.shadow_last=time.monotonic()
+        # Warm the public contract catalog ahead of the socket's normal
+        # 09:13 startup so the opening candle is not lost to master download.
+        catalog=self._catalog(pilot,loader,allowed,now.date(),now)
+        if not catalog or now<window[0]-pd.Timedelta(minutes=2):return
+        import live_feed
+        if not live_feed.momentum_connected():return
+        live_feed.subscribe_option_shadow(reference_plan(daily,catalog,allowed,now),now.date())
+        if time.monotonic()-self.shadow_log>=60:
+            self.shadow_log=time.monotonic()
+            LOG.warning("NFO WebSocket shadow coverage %s",SHADOW.status(now.timestamp()))
+
     def step(self,pilot,loader,allowed,read_cash,fetch,scan_lock,now=None):
         now=nse.as_ist(now);base=now.floor("5min")
         if self.base!=base:self.base=base;self.calls=0
         with self.lock:
             requests=sorted((k for k,v in self.want.items() if time.monotonic()-v<1200),key=lambda k:-self.want[k])
         daily=read_cash("1d")
+        try:self._shadow_step(pilot,loader,allowed,daily,now)
+        except Exception:LOG.exception("NFO WebSocket shadow unavailable; ranking unchanged")
         # Live first-candle priority; closed market: daily first, then requested review.
         order=["5m",*requests,"1d"] if nse.is_market_open(now) else ["1d",*requests]
         for tf in dict.fromkeys(order):
@@ -341,6 +363,12 @@ class PremiumCandleWorker:
                 except Exception:
                     LOG.exception("NFO reference lookup failed");data=None
                 finally:scan_lock.release()
+                # Compare broker 5m constituent data, not daily bars. No customer-facing substitution.
+                if tf!="1d":
+                    try:
+                        from nfo_ws_candles import enabled, SHADOW
+                        if enabled():SHADOW.compare_history(c,data,target)
+                    except Exception:LOG.exception("NFO shadow comparison failed")
                 row=observation(data,c,anchor,tf,target)
                 with self.lock:
                     # A valid but weak candle must not be called missing.
