@@ -3559,6 +3559,7 @@ def render_paid_fno_and_index_tab() -> None:
         plans=[("F&O Analytics Monthly", "₹2,000 / month", "Monthly analytics access"),
                ("F&O Analytics 6 Months", "₹4,000 / 6 months", "Six-month analytics access"),
                ("F&O Analytics Annual", "₹6,000 / year", "Annual analytics access")]):
+        st.info("Premium Momentum research is not enabled for this account. Market data below is observed cash movement only, not a premium-confirmed stock shortlist.")
         _render_ranked_fno_market()
         if st.toggle("Custom watchlist / index analytics",value=False,key="fno_custom_watchlist"):
             render_objective_analytics("fno_analytics", INDEX_TICKERS + DEFAULT_FNO_TICKERS, module_key="fno_index")
@@ -3600,6 +3601,7 @@ def render_paid_swing_trading_tab() -> None:
         plans=[("Price Trend Monthly", "₹1,000 / month", "Monthly analytics access"),
                ("Price Trend 6 Months", "₹3,000 / 6 months", "Six-month analytics access"),
                ("Price Trend Annual", "₹5,000 / year", "Annual analytics access")]):
+        st.info("Premium Momentum research is not enabled for this account. Market data below is observed cash movement only, not a premium-confirmed stock shortlist.")
         st.caption("Choose securities to explore market data with your active subscription.")
         render_objective_analytics("trend_analytics", SWING_CANDIDATE_TICKERS, historical=True, module_key="swing")
         render_historical_tier_lab("trend_analytics", SWING_CANDIDATE_TICKERS, "swing")
@@ -3656,6 +3658,7 @@ def render_paid_investment_tab() -> None:
     if _render_subscription_gate(module_key="investment", title="Long-Term Market Analytics",
         subtitle="Ranked long-term securities by completed daily, weekly or monthly candle movement.",
         plans=[("Long-Term Analytics Annual", "₹5,000 / year", "Annual analytics access")]):
+        st.info("Premium Momentum research is not enabled for this account. Market data below is observed cash movement only, not a premium-confirmed stock shortlist.")
         _render_ranked_investment_market()
         if st.toggle("Custom watchlist / market analytics",value=False,key="investment_custom_watchlist"):
             render_objective_analytics("long_term_analytics", INVESTMENT_CANDIDATE_TICKERS, default_timeframe="1w", historical=True, module_key="investment")
@@ -4031,6 +4034,8 @@ def _private_render_daily_scanner_tab() -> None:
     )
 
     selected_tf = timeframe_labels[selected_label]
+    _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS), selected_tf, module_key="fno_index")
+    st.caption("Separate underlying-only scanner below; its results are not premium-confirmed.")
 
     with st.expander("Scanner settings", expanded=False):
         c1, c2, c3 = st.columns([2, 1.3, 1.3])
@@ -4267,11 +4272,15 @@ def _render_institutional_shadow(df):
         st.dataframe(pd.DataFrame(q["rows"]).set_index("rank"), width="stretch")
 
 
-def _render_premium_reference_ranking(tickers, timeframe):
+def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_index"):
     """Default strict F&O research shortlist; no contract, score or internals."""
     from premium_candle_rank import PREMIUM_CANDLES, SUPPORTED
     from market_data_service import get_service,strict_premium_cash_job
-    if not _verified_live_research("fno_index"):
+    if not _verified_live_research(module_key):
+        return
+    tickers=tuple(t for t in dict.fromkeys(tickers) if t in DEFAULT_FNO_TICKERS)
+    if not tickers:
+        st.info("No listed F&O securities in this universe; option confirmation is not available.")
         return
     if timeframe not in SUPPORTED:
         st.info("Premium-confirmed research is available through daily candles. Weekly/monthly cash research is separate; no contract-roll candle is invented.")
@@ -4283,13 +4292,14 @@ def _render_premium_reference_ranking(tickers, timeframe):
         return
     jobs=[strict_premium_cash_job(DEFAULT_FNO_TICKERS,tf) for tf in dict.fromkeys(("1d",timeframe))]
     selected=tuple(j.key for j in jobs)
-    changed=st.session_state.get("strict_premium_selection")!=selected
-    st.session_state["strict_premium_selection"]=selected
+    selection_key=f"strict_premium_selection_{module_key}"
+    changed=st.session_state.get(selection_key)!=selected
+    st.session_state[selection_key]=selected
     service.request(jobs,priority=changed)
     PREMIUM_CANDLES.request(timeframe)
     @st.fragment(run_every=5.0)
     def premium_rank():
-        if not _verified_live_research("fno_index"):
+        if not _verified_live_research(module_key):
             st.rerun()
             return
         PREMIUM_CANDLES.request(timeframe)
@@ -4298,7 +4308,7 @@ def _render_premium_reference_ranking(tickers, timeframe):
         if status is None:
             st.info("No timely verified premium shortlist available yet. Older or cash-only stocks are not substituted.")
             return
-        st.caption(f"Technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
+        st.caption(f"Shared F&O universe · technical data: {status['technical_covered']}/{len(DEFAULT_FNO_TICKERS)} · premium checked: {status['checked']}/{status['cash_candidates']} · unavailable: {status['unavailable']}")
         if frame.empty:
             if status["anchor_missing"]:
                 st.info("Previous-session close unavailable for some candidates; no unverified stock is ranked.")
@@ -4309,7 +4319,16 @@ def _render_premium_reference_ranking(tickers, timeframe):
             else:
                 st.info("No verified stock qualifies for this candle.")
             return
-        st.dataframe(frame,hide_index=True,width="stretch")
+        # The only customer columns are rank and stock; directional color does
+        # not expose strikes, scores, weights, features or model internals.
+        if _verified_private_admin():
+            st.dataframe(frame,hide_index=True,width="stretch")
+        else:
+            visible=frame.loc[:,["Rank","Stock"]].copy()
+            markers=frame["Direction"].map({"LONG":"🟢 ","SHORT":"🔴 "}).fillna("")
+            visible["Stock"]=markers+visible["Stock"].astype(str)
+            st.dataframe(visible,hide_index=True,width="stretch")
+            st.caption("Green: rising underlying candle · red: falling underlying candle.")
         if status["pending"]:
             st.caption("Partial premium coverage; additional verified contracts may change the ranks.")
         st.caption("Research observations, not guaranteed price movement or trading advice.")
@@ -4517,6 +4536,8 @@ def _private_render_paid_swing_trading_tab() -> None:
     )
     if not unlocked:
         return
+    _render_premium_reference_ranking(tuple(SWING_CANDIDATE_TICKERS), "1d", module_key="swing")
+    st.caption("Listed F&O stocks only in the premium shortlist above. Underlying-only swing research is separate; non-F&O stocks have no option reference.")
     _render_research_price_tools("swing", SWING_CANDIDATE_TICKERS, "swing")
     import sys
     from market_data_service import get_service, swing_job
@@ -4550,7 +4571,7 @@ def _private_render_paid_swing_trading_tab() -> None:
         st.warning("No matching swing setups. Adjust the filters to explore more stocks." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"**All ranked Swing candidates ({len(df)})**" if admin else "#### Price Trend Stock Shortlist")
+    st.markdown(f"#### Separate underlying-only Swing research ({len(df)})")
     _render_scan_table(df, "swing_setups", "swing")
     pick = st.selectbox("Stock Chart Analysis (swing stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="swing_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="swing_backtest_btn"):
@@ -4608,6 +4629,13 @@ def _private_render_paid_investment_tab() -> None:
         st.error("Automatic scanner is not running. Check Render startup logs." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
     inv_tf = st.selectbox("Timeframe", ["1d","1w","1mo"], index=0, key="inv_research_tf")
+    if inv_tf == "1d":
+        _render_premium_reference_ranking(tuple(INVESTMENT_CANDIDATE_TICKERS), inv_tf, module_key="investment")
+        st.caption("Listed F&O stocks only in the premium shortlist above. Underlying-only investment research is separate.")
+    else:
+        st.caption("Weekly/monthly cash research is not premium-confirmed. A rolling series across option expiries is not a single verified premium candle.")
+        with st.expander("Separate daily premium confirmation (F&O only)", expanded=False):
+            _render_premium_reference_ranking(tuple(INVESTMENT_CANDIDATE_TICKERS), "1d", module_key="investment")
     job = investment_job(sys.modules[__name__], inv_lb, require_200dma, timeframe=inv_tf)
     changed = st.session_state.get("imt_investment_auto_selection") != job.key
     st.session_state["imt_investment_auto_selection"] = job.key
@@ -4620,7 +4648,7 @@ def _private_render_paid_investment_tab() -> None:
         st.warning("No investment stocks matched the 200-DMA filter right now." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"**All ranked Investment candidates · {inv_tf} ({len(df)})**" if admin else f"#### Long-Term Stock Shortlist · {inv_tf}")
+    st.markdown(f"#### Separate underlying-only Investment research · {inv_tf}")
     _render_scan_table(df, "invest_setups", "investment")
     pick = st.selectbox("Stock Chart Analysis (investment stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="inv_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):

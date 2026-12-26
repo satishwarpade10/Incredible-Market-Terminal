@@ -178,4 +178,58 @@ class PremiumTests(unittest.TestCase):
         ns["is_enabled"]=lambda:False;candle.reset_mock()
         self.assertIsNone(ns["fetch_option_reference_candles"](contract(),END));candle.assert_not_called()
 
+    def test_cross_module_ranking_checks_own_entitlement_and_filters_universe(self):
+        from unittest.mock import patch
+        import market_data_service as svc
+        from zoneinfo import ZoneInfo
+        tree=ast.parse(Path(__file__).with_name("fin1.py").read_text())
+        fn=next(x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name=="_render_premium_reference_ranking")
+        st=Mock()
+        st.session_state={}
+        st.fragment.side_effect=lambda **kwargs: (lambda f:f)
+        allowed={"swing":True,"investment":False,"fno_index":False}
+        access=Mock(side_effect=lambda module: allowed[module])
+        ns={"st":st,"_verified_live_research":access,"DEFAULT_FNO_TICKERS":["A.NS","B.NS"],"pd":pd,
+            "IST":ZoneInfo("Asia/Kolkata"),"_scan_candle_label":str}
+        exec(compile(ast.Module(body=[fn],type_ignores=[]),"premium_ui","exec"),ns)
+        view=ns["_render_premium_reference_ranking"]
+        service=Mock()
+        with patch.object(svc,"get_service",return_value=service),patch.object(p.PREMIUM_CANDLES,"request") as req,patch.object(p.PREMIUM_CANDLES,"snapshot",return_value=(DAY,p.rank_view([]),None)) as snap:
+            view(("A.NS","NONFNO.NS"),"1d",module_key="investment")
+            req.assert_not_called()
+            snap.assert_not_called()
+            view(("A.NS","NONFNO.NS","A.NS"),"1d",module_key="swing")
+            self.assertEqual(snap.call_args.args[:2],("1d",("A.NS",)))
+            self.assertTrue(all(c.args==("swing",) for c in access.call_args_list[1:]))
+            req.reset_mock();snap.reset_mock()
+            view(("A.NS",),"1w",module_key="swing")
+            req.assert_not_called();snap.assert_not_called()
+            view(("NONFNO.NS",),"1d",module_key="swing")
+            req.assert_not_called();snap.assert_not_called()
+            # Approved customers get only Rank and Stock, no Direction/Timeframe or scores.
+            ns["_verified_private_admin"]=lambda:False
+            visible=pd.DataFrame([[1,"A","LONG","1d"]],columns=p.STOCK_COLUMNS)
+            status=dict(technical_covered=2,checked=1,cash_candidates=1,unavailable=0,pending=0,anchor_missing=0)
+            snap.return_value=(DAY,visible,status)
+            view(("A.NS",),"1d",module_key="swing")
+            self.assertEqual(list(st.dataframe.call_args.args[0]),["Rank","Stock"])
+            snap.reset_mock()
+            # Loss of entitlement before the fragment executes never reveals the results.
+            access.side_effect=[True,False]
+            view(("A.NS",),"1d",module_key="swing")
+            snap.assert_not_called();st.rerun.assert_called()
+
+    def test_all_paid_modules_remain_auth_gated_and_use_shared_research(self):
+        tree=ast.parse(Path(__file__).with_name("fin1.py").read_text())
+        defs={n.name:ast.unparse(n) for n in tree.body if isinstance(n,ast.FunctionDef)}
+        for suffix,mod in (("fno_and_index","fno_index"),("swing_trading","swing"),("investment","investment")):
+            public=defs[f"render_paid_{suffix}_tab"]
+            private=defs[f"_private_render_paid_{suffix}_tab"]
+            self.assertIn(f"_verified_live_research('{mod}')",public)
+            self.assertIn("Premium Momentum research is not enabled for this account",public)
+            self.assertIn("_render_premium_reference_ranking",private)
+            self.assertIn(f"_verified_live_research('{mod}')",private)
+        self.assertIn("_render_premium_reference_ranking",defs["_private_render_daily_scanner_tab"])
+        self.assertIn("_verified_private_admin()",defs["_private_render_daily_scanner_tab"])
+
 if __name__=="__main__":unittest.main()
