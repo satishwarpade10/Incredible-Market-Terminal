@@ -250,12 +250,21 @@ class PremiumTests(unittest.TestCase):
         self.assertEqual(w.snapshot("1d",daily.Symbol,now)[2]["unavailable"],1)
         self.assertTrue(w.snapshot("1d",daily.Symbol,now)[1].empty)
 
+    def test_missing_reference_contract_is_not_provider_failure(self):
+        daily=cash_frame(DAY,[row("TEST.NS",prev=1000,prevday="2026-12-23"),row("OTHER.NS",ok=False)])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=DAY.date(),catalog={"OTHER.NS":[contract(ticker="OTHER.NS")]})
+        fetch=Mock();w=p.PremiumCandleWorker();now=T("2026-12-27 11:45")
+        w.step(pilot,Mock(),list(daily.Symbol),lambda tf:daily if tf=="1d" else None,fetch,threading.RLock(),now)
+        _,r,status=w.snapshot("1d",daily.Symbol,now)
+        self.assertTrue(r.empty);self.assertEqual(status["no_contract"],1)
+        self.assertEqual(status["unavailable"],0);fetch.assert_not_called()
+
     def test_nfo_provider_uses_token_and_interval(self):
         tree=ast.parse(Path(__file__).with_name("angel_data.py").read_text())
         funcs=[x for x in tree.body if isinstance(x,ast.FunctionDef) and x.name in ("fetch_option_reference_candles","_to_frame")]
         candle=Mock()
         ns={"pd":pd,"List":List,"Optional":Optional,"IST":ZoneInfo("Asia/Kolkata"),"log":logging.getLogger(__name__),"scanner_engine":scanner_engine,
-            "is_enabled":lambda:True,"history_quota_wait":lambda:0,"_candles":candle}
+            "is_enabled":lambda:True,"history_enabled":lambda:True,"history_quota_wait":lambda:0,"_candles":candle}
         exec(compile(ast.Module(body=funcs,type_ignores=[]),"angel_data.py","exec"),ns)
         for tf,d,t,interval in [("5m",sample(),END,"FIVE_MINUTE"),("1d",daily_option(),DAY,"ONE_DAY")]:
             candle.return_value=[[i.isoformat(),*r] for i,r in d.iterrows()]

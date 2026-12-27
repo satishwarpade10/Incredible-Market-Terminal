@@ -411,8 +411,9 @@ class PremiumCandleWorker:
                 c=reference_contract(catalog.get(ticker,()),anchor,"CE" if direction=="LONG" else "PE",target.date())
                 if c is None or c.expiry<now.date():
                     with self.lock:
-                        old["checked"][ticker]="unavailable"
+                        old["checked"][ticker]="no_contract"
                         old.get("miss",{}).pop(ticker,None)
+                    LOG.info("Reference option unavailable for %s on %s",ticker,target.date())
                     continue
                 if not scan_lock.acquire(blocking=False):return
                 try:
@@ -476,7 +477,7 @@ class PremiumCandleWorker:
             values=[dict(r) for k,r in v["rows"].items() if k in allowed]
             status={"cash_covered":v["coverage"],"technical_covered":v["technical_covered"],"cash_candidates":len(v["qualified"]),
                     "checked":len(v["qualified"]&set(v["checked"])),"unavailable":sum(1 for k,s in v["checked"].items() if k in v["qualified"] and s=="unavailable"),
-                    "pending":len(v["qualified"]-set(v["checked"])),"anchor_missing":v["anchor_missing"],"cash_reasons":dict(v.get("reasons",{}))}
+                    "pending":len(v["qualified"]-set(v["checked"])),"no_contract":sum(1 for k,s in v["checked"].items() if k in v["qualified"] and s=="no_contract"),"anchor_missing":v["anchor_missing"],"cash_reasons":dict(v.get("reasons",{}))}
         return target,rank_view(values),status
     def start(self,pilot,loader,allowed,read_cash,fetch,scan_lock):
         if self.thread and self.thread.is_alive():return

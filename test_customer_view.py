@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import unittest
 import pandas as pd
-from customer_view import PUBLIC_COLUMNS, project_shortlist, project_objective, project_historical, cards_html
+from customer_view import PUBLIC_COLUMNS, project_shortlist, project_objective, project_historical, project_closed_cash_ranking, cards_html
 
 STAMP='24-Dec-2026 11:15 IST'
 LATEST='LATEST AVAILABLE (NOT EXCHANGE-GUARANTEED LIVE)'
@@ -27,6 +27,18 @@ class CustomerViewTests(unittest.TestCase):
         self.assertEqual(view.Rank.tolist(),[1,2])
         self.assertNotIn(SECRET,view.to_csv(index=False))
         self.assertIn('PremiumTier',df)
+    def test_separate_closed_cash_ranking_checks_exact_boundary_and_status(self):
+        df=sample();target=pd.Timestamp('2026-12-24 11:15',tz='Asia/Kolkata')
+        df.attrs['imt_scheduler_boundary']=str(target)
+        result=project_closed_cash_ranking(df,target)
+        self.assertEqual(list(result),['Rank','Stock'])
+        self.assertEqual(result.Stock.tolist(),['🟢 INDUSINDBK'])
+        self.assertEqual(result.Rank.tolist(),[1]);self.assertNotIn(SECRET,result.to_csv(index=False))
+        self.assertTrue(project_closed_cash_ranking(df,target+pd.Timedelta(minutes=5)).empty)
+        df.loc[0,'SignalCandleTimeIST']='24-Dec-2026 11:10 IST'
+        self.assertTrue(project_closed_cash_ranking(df,target).empty)
+        df.loc[0,'SignalCandleTimeIST']=STAMP;df.attrs.clear()
+        self.assertTrue(project_closed_cash_ranking(df,target).empty)
     def test_actual_move_not_trade_direction(self):
         view=project_shortlist(sample())
         self.assertEqual(view['Candle move (%)'].tolist(),[0.56,-1.60])

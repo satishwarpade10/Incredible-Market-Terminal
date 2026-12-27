@@ -124,7 +124,7 @@ def is_enabled() -> bool:
 
 
 def history_enabled() -> bool:
-    """Cash historical candles use Yahoo; WebSocket login is independent."""
+    """Historical REST is disabled; Angel One is used for live WebSocket only."""
     return False
 
 
@@ -441,9 +441,8 @@ _candle_call_lock = threading.RLock()
 
 def _candles(exchange: str, token: str, a_interval: str, start: datetime, end: datetime, ticker: str = ""):
     """Count every attempt; never retry a provider rate-limit response immediately."""
-    # Stock/cash history stays on Yahoo. Exact daily option premium uses the
-    # separate NFO ONE_DAY endpoint; no other Angel historical requests.
-    if not history_enabled() and not (exchange == "NFO" and a_interval == "ONE_DAY" and str(token).isdigit()):
+    # No historical REST request (cash or NFO) may start a broker login.
+    if not history_enabled():
         return None
     params = {"exchange": exchange, "symboltoken": token, "interval": a_interval,
               "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
@@ -573,10 +572,12 @@ def _fetch_ohlcv_uncached(ticker: str, interval: str, period: str,
 def fetch_option_reference_candles(contract, cutoff, timeframe="5m"):
     """Read-only exact NFO premium OHLCV using the verified master token.
 
-    Production allows ONE_DAY only; intraday NFO history is blocked by
-    _candles, while WebSocket ticks continue independently. No Yahoo/cash
-    fallback or guessed quote; share the existing API quota and login.
+    Production historical REST is disabled for both cash and NFO.
+    Live WebSocket ticks continue independently. Never interpret Yahoo cash
+    OHLC as option premiums. A future authorized history policy must be explicit.
     """
+    if not history_enabled():
+        return None
     import nse_calendar as nse
     try:
         now=nse.as_ist(cutoff)

@@ -85,6 +85,29 @@ def project_shortlist(df,*,snapshot=False):
     v=pd.DataFrame(out,columns=columns);v.attrs={};return v
 
 
+def project_closed_cash_ranking(df, target):
+    """Separate as-of cash research, never premium-confirmed or a live signal."""
+    columns = ['Rank', 'Stock']
+    if df is None or df.empty or target is None:
+        return pd.DataFrame(columns=columns)
+    try:
+        target = pd.Timestamp(target)
+        if target.tzinfo is None or pd.Timestamp(df.attrs.get('imt_scheduler_boundary')) != target:
+            return pd.DataFrame(columns=columns)
+        stamp = target.tz_convert('Asia/Kolkata').strftime('%d-%b-%Y %H:%M IST')
+    except (TypeError, ValueError, OverflowError):
+        return pd.DataFrame(columns=columns)
+    view = project_shortlist(df)
+    view = view.loc[(view['Data status'] == 'Latest available') & (view['Candle end (IST)'] == stamp) &
+                    view['Close (₹)'].notna() & (view['Stock'] != 'Unavailable')].drop_duplicates('Stock')
+    rows = []
+    for _, row in view.iterrows():
+        move = _number(row['Candle move (%)'])
+        marker = '🟢 ' if move is not None and move > 0 else ('🔴 ' if move is not None and move < 0 else '')
+        rows.append((len(rows)+1, marker+row['Stock']))
+    return pd.DataFrame(rows, columns=columns)
+
+
 def project_objective(df):
     """User-selected market data, no strategy-supplied symbols or criteria."""
     out=[]

@@ -24,21 +24,16 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIsNone(candles('NSE', '123', 'ONE_DAY', None, None))
         self.assertIsNone(candles('NFO', '456', 'FIVE_MINUTE', None, None))
         self.assertIsNone(candles('NFO', 'not-a-token', 'ONE_DAY', None, None))
+        self.assertIsNone(candles('NFO', '456', 'ONE_DAY', None, None))
         ns['_login'].assert_not_called()
-    def test_only_exact_nfo_daily_can_use_angel_rest(self):
-        from datetime import datetime
-        from unittest.mock import Mock
-        smart = Mock()
-        smart.getCandleData.return_value = {"status":True,"data":[["2026-12-24T09:15:00+05:30",10,16,9,15,100]]}
-        ns = {'_login':Mock(return_value=smart),'_throttle':lambda:True}
-        ns['history_enabled'] = function('angel_data.py','history_enabled',ns)
-        candles = function('angel_data.py','_candles',ns)
-        start,end = datetime(2026,12,1,9,15),datetime(2026,12,24,15,30)
-        self.assertEqual(candles('NFO','456','ONE_DAY',start,end),smart.getCandleData.return_value['data'])
-        smart.getCandleData.assert_called_once_with({'exchange':'NFO','symboltoken':'456','interval':'ONE_DAY','fromdate':'2026-12-01 09:15','todate':'2026-12-24 15:30'})
-        self.assertIsNone(candles('NSE','123','ONE_DAY',start,end))
-        self.assertIsNone(candles('NFO','456','FIVE_MINUTE',start,end))
-        self.assertEqual(smart.getCandleData.call_count,1)
+    def test_all_nfo_history_blocks_before_credentials(self):
+        ns = {'_login':Mock(side_effect=AssertionError('Historical login forbidden')),
+              'history_enabled':lambda:False,'is_enabled':Mock(side_effect=AssertionError('Historical login forbidden'))}
+        fn = function('angel_data.py','fetch_option_reference_candles',ns)
+        for tf in ('1d','5m','30m','1h'):
+            self.assertIsNone(fn(SimpleNamespace(token='456'),pd.Timestamp('2026-12-24 15:30',tz='Asia/Kolkata'),tf))
+        ns['_login'].assert_not_called()
+        ns['is_enabled'].assert_not_called()
     def test_history_entrypoints_fail_closed_before_cache_and_credentials(self):
         ns = {'history_enabled': lambda: False, 'is_enabled': Mock(side_effect=AssertionError())}
         self.assertIsNone(function('angel_data.py', 'fetch_ohlcv', ns)('UBL.NS','1d','1y'))

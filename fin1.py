@@ -4166,7 +4166,7 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
         st.info("Premium-confirmed research is available through daily candles. Weekly/monthly cash research is separate; no contract-roll candle is invented.")
         return
     service=get_service()
-    st.markdown(f"#### Momentum Stock Shortlist · {timeframe}")
+    st.markdown(f"#### Premium-confirmed Stock Shortlist · {timeframe}")
     if service is None:
         st.info("Verified momentum screening is temporarily unavailable.")
         return
@@ -4185,7 +4185,7 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
         PREMIUM_CANDLES.request(timeframe)
         target, frame, status = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
         import nse_calendar as nse
-        review=timeframe!="1d" and not nse.is_market_open(pd.Timestamp.now(tz=IST))
+        review=not nse.is_market_open(pd.Timestamp.now(tz=IST))
         st.caption(f"Completed candle: {_scan_candle_label(target)}" + (" · Closed-session review, not a live signal." if review else ""))
         if status is None:
             st.info("No timely verified premium shortlist available yet. Older or cash-only stocks are not substituted.")
@@ -4202,7 +4202,9 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
             elif status["pending"]:
                 st.info("Checking premium confirmations…")
             elif status["unavailable"]:
-                st.info("Premium verification incomplete. No confirmed stock ranking is available yet.")
+                st.info("Historical option-premium data is unavailable or incomplete. Cash history is not treated as premium confirmation." if review else "Premium verification incomplete. No confirmed stock ranking is available yet.")
+            elif status.get("no_contract"):
+                st.info("No qualifying stock has a verified listed reference option for this candle.")
             elif status["technical_covered"]<len(DEFAULT_FNO_TICKERS):
                 st.info("No qualifying stocks yet in verified data. Some securities have incomplete data.")
             else:
@@ -4332,6 +4334,22 @@ def _private_render_paid_fno_and_index_tab() -> None:
         if service is None:
             st.info("Choose a timeframe and run the F&O scan.")
         return
+    # Closed-session stock research uses the existing Yahoo-backed completed
+    # candle job; it is not an alternative input to the strict premium rank.
+    # Keep it separate and above indices, with the same entitlement check.
+    import nse_calendar as nse
+    from premium_candle_rank import SUPPORTED as PREMIUM_TFS
+    if not admin and active_tf in PREMIUM_TFS and not nse.is_market_open(pd.Timestamp.now(tz=IST)) and _verified_live_research("fno_index"):
+        from customer_view import project_closed_cash_ranking
+        st.markdown(f"#### Historical Stock Ranking · {active_tf}")
+        st.caption("Yahoo Finance · completed stock candles only. Not premium-confirmed; not a live signal.")
+        cash_target=scanner_engine.expected_completed_end(active_tf,pd.Timestamp.now(tz=IST))
+        cash_view=project_closed_cash_ranking(_scanner_display_df(fno_df),cash_target)
+        if cash_view.empty:
+            st.info("No matching fresh stock research results for this completed candle yet.")
+        else:
+            st.caption(f"Candle: {_scan_candle_label(cash_target)} · {len(cash_view)} ranked stocks")
+            st.dataframe(cash_view,hide_index=True,width="stretch")
     # Keep the existing snapshot section separate and unchanged in purpose.
     st.markdown("#### NSE Index Snapshot")
     if idx_df is not None and not idx_df.empty:
@@ -4367,7 +4385,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
     mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
     from premium_candle_rank import SUPPORTED as PREMIUM_TFS
     if not admin and active_tf in PREMIUM_TFS:
-        return  # strict premium-confirmed stock list above is the only shortlist
+        return  # strict premium shortlist and separately labeled closed-session cash ranking above
     st.markdown(f"#### Separate underlying-only research · {active_tf}" if admin else f"#### Underlying-only research · {active_tf}")
     if admin:
         with st.expander("About precision ranking"):
