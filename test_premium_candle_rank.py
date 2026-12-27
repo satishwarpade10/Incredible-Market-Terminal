@@ -193,6 +193,27 @@ class PremiumTests(unittest.TestCase):
         self.assertEqual(w.snapshot("5m",["TEST.NS"],now)[1].Stock.tolist(),["TEST"])
         self.assertTrue(w.snapshot("5m",["TEST.NS"],END+pd.Timedelta(minutes=3))[1].empty)
 
+    def test_live_audit_records_only_actual_rank_once_and_never_closed(self):
+        import json
+        now=END+pd.Timedelta(seconds=10);prev=n.previous_close(END.date())
+        daily=cash_frame(prev,[row("TEST.NS",close=1000,session=str(prev.date()))])
+        current=cash_frame(END,[row("TEST.NS",close=1040)])
+        pilot=SimpleNamespace(lock=threading.RLock(),day=END.date(),catalog={"TEST.NS":[contract()]})
+        w=p.PremiumCandleWorker()
+        args=(pilot,Mock(),["TEST.NS"],lambda tf:daily if tf=="1d" else current if tf=="5m" else None,Mock(return_value=sample()),threading.RLock())
+        with self.assertLogs("imt.premium_candles",level="WARNING") as logs:
+            w.step(*args,now)
+            w.step(*args,now+pd.Timedelta(seconds=1))
+        reports=[json.loads(x.split("IMT_LIVE_RANK_AUDIT ",1)[1]) for x in logs.output if "IMT_LIVE_RANK_AUDIT " in x]
+        self.assertEqual(len(reports),2)
+        self.assertEqual(reports[0]["rows"],[])
+        self.assertEqual(reports[1]["rows"][0]["first_seen"],str(now))
+        self.assertEqual(reports[1]["rows"][0]["premium_close"],13)
+        self.assertEqual(reports[1]["rows"][0]["cash_close"],1040)
+        self.assertEqual(reports[1]["rows"][0]["expiry"],"2027-01-28")
+        self.assertEqual(reports[1]["checked"],{"TEST.NS":"qualified"})
+        self.assertEqual(w.snapshot("5m",["TEST.NS"],now)[1].columns.tolist(),p.STOCK_COLUMNS)
+
     def test_budget_and_pending_never_rank_unchecked_contracts(self):
         names=[f"S{i}.NS" for i in range(11)]
         daily=cash_frame(DAY,[row(t,prev=1000,prevday="2026-12-23") for t in names])

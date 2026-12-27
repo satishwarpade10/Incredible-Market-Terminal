@@ -4186,7 +4186,8 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
         target, frame, status = PREMIUM_CANDLES.snapshot(timeframe,tickers,pd.Timestamp.now(tz=IST))
         import nse_calendar as nse
         review=not nse.is_market_open(pd.Timestamp.now(tz=IST))
-        st.caption(f"Completed candle: {_scan_candle_label(target)}" + (" · Closed-session review, not a live signal." if review else ""))
+        historical_daily = timeframe == "1d" and target is not None and target.date() != pd.Timestamp.now(tz=IST).date()
+        st.caption(f"Completed candle: {_scan_candle_label(target)}" + (" · Closed-session review, not a live signal." if review or historical_daily else ""))
         if status is None:
             st.info("No timely verified premium shortlist available yet. Older or cash-only stocks are not substituted.")
             return
@@ -4262,7 +4263,10 @@ def _private_render_paid_fno_and_index_tab() -> None:
         tf_choice = st.selectbox("Timeframe", timeframes, index=0 if scan_mode == "Intraday" else 3, key=f"customer_fno_tf_{scan_mode}")
         fno_count = len(DEFAULT_FNO_TICKERS)
         lookback = 10
-    _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS[:fno_count]), tf_choice)
+    import nse_calendar as nse
+    live_rank_mode = nse.is_market_open(pd.Timestamp.now(tz=IST))
+    if live_rank_mode:
+        _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS[:fno_count]), tf_choice)
     if admin and scan_mode == "Intraday" and tf_choice == "5m":
         with st.expander("Separate legacy first-candle research", expanded=False):
             _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
@@ -4290,8 +4294,10 @@ def _private_render_paid_fno_and_index_tab() -> None:
         shown = tuple((v["boundary"], v["saved"], v["target"]) for v in views)
         @st.fragment(run_every=5.0)
         def scan_status():
-            if not _verified_live_research("fno_index"):
+            if (not _verified_live_research("fno_index") or
+                    nse.is_market_open(pd.Timestamp.now(tz=IST)) != live_rank_mode):
                 st.rerun()
+                return
             latest = [service.read(job) for job in jobs]
             # Group equal candle dates; identify stale or missing sections explicitly.
             groups = {}
@@ -4339,7 +4345,7 @@ def _private_render_paid_fno_and_index_tab() -> None:
     # Keep it separate and above indices, with the same entitlement check.
     import nse_calendar as nse
     from premium_candle_rank import SUPPORTED as PREMIUM_TFS
-    if not admin and active_tf in PREMIUM_TFS and not nse.is_market_open(pd.Timestamp.now(tz=IST)) and _verified_live_research("fno_index"):
+    if not live_rank_mode and _verified_live_research("fno_index"):
         from customer_view import project_closed_cash_ranking
         st.markdown(f"#### Historical Stock Ranking · {active_tf}")
         st.caption("Yahoo Finance · completed stock candles only. Not premium-confirmed; not a live signal.")
@@ -4384,8 +4390,8 @@ def _private_render_paid_fno_and_index_tab() -> None:
         st.info("No matching index patterns in the available results." if admin else "No matching indices in the available results.")
     mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
     from premium_candle_rank import SUPPORTED as PREMIUM_TFS
-    if not admin and active_tf in PREMIUM_TFS:
-        return  # strict premium shortlist and separately labeled closed-session cash ranking above
+    if not admin and (not live_rank_mode or active_tf in PREMIUM_TFS):
+        return  # one stock ranking: closed-session cash OR live premium-confirmed
     st.markdown(f"#### Separate underlying-only research · {active_tf}" if admin else f"#### Underlying-only research · {active_tf}")
     if admin:
         with st.expander("About precision ranking"):

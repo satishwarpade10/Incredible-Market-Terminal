@@ -9,6 +9,7 @@ No orders, institutional identity inference, or guarantee of returns.
 """
 from __future__ import annotations
 import logging
+import json
 import threading
 import time
 import numpy as np
@@ -246,6 +247,7 @@ class PremiumCandleWorker:
         self.base=None;self.calls=0;self.catalog={};self.catalog_day=None;self.last_load=0
         self.shadow_last=0;self.shadow_log=0
         self.shadow_flush=0;self.shadow_prune=None;self.shadow_base=None;self.shadow_cursor=0
+        self.audit_latest={};self.audit_heartbeat=0.
     def request(self,tf):
         if tf in SUPPORTED:
             with self.lock:self.want[tf]=time.monotonic()
@@ -336,16 +338,56 @@ class PremiumCandleWorker:
         try:self._shadow_record(c,data,"5m",target,max(now,nse.as_ist()))
         except Exception:LOG.exception("NFO shadow sample record failed")
 
+    def _audit(self,tf,target,now,view,phase):
+        """Private production evidence, not a signal or a quote/order record.
+        Emit on status/priority changes, not each polling loop; include only
+        completed signals and their first detection timestamp, never credentials.
+        """
+        if tf == "1d" or not nse.is_market_open(now) or target.date()!=now.date():
+            return
+        with self.lock:
+            qualified=view["qualified"]
+            checked=view["checked"]
+            ordered=sorted(view["rows"].values(),key=lambda r:(-r["_score"],-r["_premium_move"],r["Stock"]))
+            rows=[dict(rank=i+1,stock=r["Stock"],direction=r["Direction"],
+                       token=str(r["_token"]),strike=r["_strike"],expiry=r.get("_expiry"),kind=r.get("_kind"),first_seen=r.get("_first_seen"),
+                       cash_close=r.get("_cash_close"),premium_close=r.get("_premium_close"))
+                  for i,r in enumerate(ordered)]
+            payload=dict(timeframe=tf,candle_end=str(target),phase=phase,
+                         cash_covered=view["coverage"],technical_covered=view["technical_covered"],
+                         cash_candidates=sorted(qualified),checked={k:checked[k] for k in sorted(qualified) if k in checked},
+                         pending=view["pending"],anchor_missing=view["anchor_missing"],rows=rows)
+            key=json.dumps({k:v for k,v in payload.items() if k!="phase"},sort_keys=True,default=str)
+            if self.audit_latest.get(tf)==(key,phase) or (self.audit_latest.get(tf,(None,None))[0]==key and phase!="catalog_unavailable"):return
+            self.audit_latest[tf]=(key,phase)
+        payload["observed_at"]=str(now)
+        LOG.warning("IMT_LIVE_RANK_AUDIT %s",json.dumps(payload,sort_keys=True,default=str))
+
     def step(self,pilot,loader,allowed,read_cash,fetch,scan_lock,now=None):
         now=nse.as_ist(now);base=now.floor("5min")
         if self.base!=base:self.base=base;self.calls=0
         with self.lock:
             requests=sorted((k for k,v in self.want.items() if time.monotonic()-v<1200),key=lambda k:-self.want[k])
         daily=read_cash("1d")
+        # Feed-health evidence even when no eligible stock or completed candle.
+        if self.thread and self.thread.is_alive() and nse.is_market_open(now) and time.monotonic()-self.audit_heartbeat>=60:
+            self.audit_heartbeat=time.monotonic()
+            try:
+                import live_feed, angel_data
+                from nfo_ws_candles import SHADOW, enabled
+                connected=live_feed.momentum_connected()
+                fresh,quotes,contracts=pilot.coverage(now.timestamp(),connected)
+                LOG.warning("IMT_LIVE_FEED_AUDIT %s",json.dumps(dict(
+                    observed_at=str(now),cash_socket=connected,pilot_fresh=fresh,
+                    option_quotes=quotes,option_contracts=contracts,
+                    historical_rest=angel_data.history_enabled(),shadow_enabled=enabled(),
+                    shadow=SHADOW.status(now.timestamp())),default=str,sort_keys=True))
+            except Exception:
+                LOG.exception("Live feed audit unavailable")
         try:self._shadow_step(pilot,loader,allowed,daily,now)
         except Exception:LOG.exception("NFO WebSocket shadow unavailable; ranking unchanged")
         # Live first-candle priority; closed market: daily first, then requested review.
-        order=["5m",*requests,"1d"] if nse.is_market_open(now) else ["1d",*requests]
+        order=["5m",*requests,"30m","1h","1d"] if nse.is_market_open(now) else ["1d",*requests]
         for tf in dict.fromkeys(order):
             target=nse.expected_end(tf,now,MINUTES)
             if target is None or not _timely(tf,target,now):continue
@@ -383,9 +425,12 @@ class PremiumCandleWorker:
                 old["reasons"]=dict(cash.attrs.get("imt_cash_reasons",{}))
                 old["reasons"].update(anchor_missing=anchor_missing,chase_rejected=chase_rejected,direction_rejected=direction_rejected)
                 old["pending"]=len(old["qualified"]-set(old["checked"]))
+            self._audit(tf,target,now,old,"cash_ready")
             if not candidates:continue
             catalog=self._catalog(pilot,loader,allowed,target.date(),now)
-            if not catalog:continue
+            if not catalog:
+                self._audit(tf,target,now,old,"catalog_unavailable")
+                continue
             # New candidates precede retryable provider misses, preserving
             # the shared budget for securities that have not yet been checked.
             with self.lock:
@@ -413,6 +458,8 @@ class PremiumCandleWorker:
                     with self.lock:
                         old["checked"][ticker]="no_contract"
                         old.get("miss",{}).pop(ticker,None)
+                        old["pending"]=len(old["qualified"]-set(old["checked"]))
+                    self._audit(tf,target,now,old,"option_checked")
                     LOG.info("Reference option unavailable for %s on %s",ticker,target.date())
                     continue
                 if not scan_lock.acquire(blocking=False):return
@@ -463,8 +510,13 @@ class PremiumCandleWorker:
                         old["checked"][ticker]="qualified" if row else "weak"
                         if row:
                             row["_score"]=round(.65*row["_score"]+.35*cs,2)
+                            row["_first_seen"]=str(max(now,nse.as_ist())) if self.thread and self.thread.is_alive() else str(now)
+                            row["_cash_close"]=float(cash.loc[cash.Symbol==ticker,"Close"].iloc[0])
+                            row["_premium_close"]=float(agg.Close.iloc[-1])
+                            row["_expiry"]=str(c.expiry);row["_kind"]=c.kind
                             old["rows"][ticker]=row
                     old["pending"]=len(old["qualified"]-set(old["checked"]))
+                self._audit(tf,target,max(now,nse.as_ist()) if self.thread and self.thread.is_alive() else now,old,"option_checked")
                 if self.thread and self.thread.is_alive() and tf!="1d" and not _timely(tf,target,nse.as_ist()):break
         try:self._shadow_sample(fetch,scan_lock,now)
         except Exception:LOG.exception("NFO shadow sample unavailable; ranking unchanged")

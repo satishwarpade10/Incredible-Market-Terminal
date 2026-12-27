@@ -105,8 +105,8 @@ def standard_jobs(fin):
     for tickers in (fin.DEFAULT_FNO_TICKERS, fin.INVESTMENT_CANDIDATE_TICKERS):
         job = market_rank_job(tickers, '1d')
         jobs.setdefault(job.key, job)
-    # Daily anchors and first-candle technical screen are prepared once globally.
-    for tf in ("1d","5m"):
+    # Daily anchors and the audited intraday horizons run without any UI open.
+    for tf in ("1d","5m","30m","1h"):
         job=strict_premium_cash_job(fin.DEFAULT_FNO_TICKERS,tf)
         jobs.setdefault(job.key,job)
     # Every available timeframe, both modes, default 10-bar lookback and full universe.
