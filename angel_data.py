@@ -123,6 +123,11 @@ def is_enabled() -> bool:
     return all(os.environ.get(k) for k in _ENV_NAMES)
 
 
+def history_enabled() -> bool:
+    """Historical candles must never use Angel One; WebSocket login is independent."""
+    return False
+
+
 def source_note(ticker: str) -> str:
     """One line for the page: which provider served this ticker, and why not Angel."""
     t = str(ticker).strip().upper()
@@ -436,6 +441,8 @@ _candle_call_lock = threading.RLock()
 
 def _candles(exchange: str, token: str, a_interval: str, start: datetime, end: datetime, ticker: str = ""):
     """Count every attempt; never retry a provider rate-limit response immediately."""
+    if not history_enabled():
+        return None
     params = {"exchange": exchange, "symboltoken": token, "interval": a_interval,
               "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
     relogged = False
@@ -597,6 +604,8 @@ _memo_lock = threading.Lock()
 def fetch_ohlcv(ticker: str, interval: str, period: str,
                 normalizer: Optional[Callable[[pd.DataFrame], pd.DataFrame]] = None) -> Optional[pd.DataFrame]:
     """Same result as before; identical requests within a few seconds reuse the last answer."""
+    if not history_enabled():
+        return None
     # A candle boundary invalidates an earlier memo immediately, not 25s later.
     now_ist = pd.Timestamp.now(tz=IST)
     tf = {"1wk":"1w", "60m":"1h"}.get(str(interval).lower(), str(interval).lower())
@@ -626,7 +635,7 @@ def fetch_many(tickers: List[str], interval: str, period: str,
     failures do not prevent other eligible instruments from using Angel.
     """
     out: Dict[str, pd.DataFrame] = {}
-    if not is_enabled() or str(interval).lower() not in _INTERVALS or not _period_to_days(period):
+    if not history_enabled() or not is_enabled() or str(interval).lower() not in _INTERVALS or not _period_to_days(period):
         return out
     workers = max(1, min(3, int(os.environ.get("IMT_ANGEL_WORKERS", "3"))))
     def fetch(t):

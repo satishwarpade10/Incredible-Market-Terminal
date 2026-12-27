@@ -222,7 +222,7 @@ _INTRADAY_RECOVERY_MAX_BYTES = 16 * 1024 * 1024
 def _recover_stale_intraday(tickers: List[str], frames: Dict[str, pd.DataFrame],
                             timeframe: str, source: str, base: int, mins: int,
                             cutoff: pd.Timestamp, *, max_pending=None) -> Dict[str, pd.DataFrame]:
-    """Try Angel history for genuinely stale/missing symbols, even in a large scan.
+    """Retry Yahoo history for genuinely stale/missing symbols, even in a large scan.
 
     Use a complete history from one provider rather than splice two feeds, and
     only replace a frame when it actually contains the expected completed bar.
@@ -270,40 +270,28 @@ def _recover_stale_intraday(tickers: List[str], frames: Dict[str, pd.DataFrame],
             logger.warning("%s automatic freshness retry cooling down: %d stale/missing", timeframe, total_pending)
             return frames
         logger.warning("%s automatic freshness recovery: attempting up to %d of %d stale/missing; expected %s", timeframe, len(pending), total_pending, expected)
-    if not angel_data.is_enabled():
-        logger.warning("%s freshness retry unavailable: Angel One is not configured", timeframe)
-        return frames
-    # Angel historical calls are globally throttled by angel_data. A broad
-    # stale Yahoo response may still require many calls; do not multiply them
-    # through concurrent scans or retry indefinitely.
+    # Retry bounded Yahoo batches; never use Angel historical REST.
     retry_started = time_module.monotonic()
     deadline = retry_started + (90.0 if max_pending is None else 5.0)
     recovered = attempts = failures = 0
     # Recover symbols with existing history first; missing symbols follow.
     pending.sort(key=lambda t: t not in frames or frames[t].empty)
-    from concurrent.futures import ThreadPoolExecutor
-
-    def _fetch_alt(tk):
-        try:
-            return angel_data.fetch_ohlcv(tk, source, PAID_FNO_PERIODS[timeframe],
-                                          normalizer=_normalize_single_ohlcv)
-        except Exception as exc:
-            logger.warning("%s freshness retry failed for %s: %s", timeframe, tk, type(exc).__name__)
-            return None
-
-    # Speed: overlap network latency three symbols at a time. angel_data._throttle
-    # still spaces request starts globally, so the request rate is not increased.
+    # Small batches keep retries bounded.
     _WAVE = max(1, min(3, int(os.environ.get("IMT_STALE_WAVE", "3"))))
     for wave_start in range(0, len(pending), _WAVE):
-        if time_module.monotonic() >= deadline or failures >= 5 or angel_data.history_quota_wait() > 0:
+        if time_module.monotonic() >= deadline or failures >= 5:
             break
         wave = pending[wave_start:wave_start + _WAVE]
         attempts += len(wave)
         if max_pending is not None:
             for ticker in wave:
                 _INTRADAY_RETRY_AFTER[(timeframe, str(expected), ticker)] = time_module.monotonic() + 3600
-        with ThreadPoolExecutor(max_workers=_WAVE) as pool:
-            fetched = list(pool.map(_fetch_alt, wave))
+        try:
+            retry = fetch_batch_ohlcv(wave, source, PAID_FNO_PERIODS[timeframe], _prefer_angel=False)
+        except Exception as exc:
+            logger.warning("%s Yahoo freshness retry failed: %s", timeframe, type(exc).__name__)
+            retry = {}
+        fetched = [retry.get(t) for t in wave]
         for ticker, alternate in zip(wave, fetched):
             if failures >= 5:
                 break
@@ -475,26 +463,6 @@ def _extract_ticker_slice(raw: pd.DataFrame, ticker: str, total_tickers: int) ->
     return pd.DataFrame()
 
 
-def _angel_first_history(tickers, interval, period, validator=None):
-    """Prefer Angel for each eligible missing history; reject stale data before fallback."""
-    if not tickers or not angel_data.is_enabled():
-        return {}
-    started = time_module.perf_counter()
-    raw = angel_data.fetch_many(list(tickers), interval, period, normalizer=_normalize_single_ohlcv)
-    accepted = {}
-    for t, frame in raw.items():
-        if frame is None or frame.empty:
-            continue
-        if validator is not None and not validator(frame):
-            continue
-        accepted[t] = frame
-    logging.getLogger("imt.market_data").warning(
-        "ANGEL FIRST %s: accepted=%d/%d returned=%d fallback=%d elapsed=%.2fs quota_wait=%.1fs",
-        interval, len(accepted), len(tickers), len(raw), len(tickers)-len(accepted),
-        time_module.perf_counter()-started, angel_data.history_quota_wait())
-    return accepted
-
-
 def fetch_batch_ohlcv(
     tickers: List[str],
     interval: str,
@@ -502,20 +470,16 @@ def fetch_batch_ohlcv(
     batch_size: int = 40,
     _prefer_angel: Optional[bool] = None,
 ) -> Dict[str, pd.DataFrame]:
-    """Fetch Angel first, then Yahoo only for unresolved symbols (or explicit recovery)."""
+    """Fetch historical OHLCV from Yahoo, irrespective of live market state.
+
+    _prefer_angel is retained solely for existing caller compatibility.
+    """
     results: Dict[str, pd.DataFrame] = {}
     clean_tickers = list(dict.fromkeys(
         str(ticker).strip().upper() for ticker in tickers if str(ticker).strip()
     ))
     if not clean_tickers:
         return results
-
-    # Explicit False is reserved for a fallback that already attempted Angel.
-    if _prefer_angel is not False:
-        results.update(_angel_first_history(clean_tickers, interval, period))
-        clean_tickers = [t for t in clean_tickers if t not in results]
-        if not clean_tickers:
-            return results
 
     batch_size = max(1, min(int(batch_size), int(os.environ.get("IMT_YF_BATCH_MAX", "24"))))
     # Serialise Yahoo batch invocations across Streamlit sessions, while keeping
@@ -551,7 +515,7 @@ def fetch_batch_ohlcv(
 
 
 # Shared candle-keyed per-symbol cache. Never retain a forming or stale candle
-# as fresh. Every new supported history prefers Angel; existing caches are reused.
+# as fresh. Historical caches contain Yahoo bars only.
 _CLOSED_BATCH_CACHE = {}
 _HISTORY_RETRY_AFTER = {}
 _CLOSED_SCAN_CACHE = {}
@@ -573,82 +537,10 @@ def _verified_completed_history(frame, tf, cutoff, expected):
     return bars
 
 
-# A separate daily fallback uses the existing Angel request throttle. Do not
-# accept a nonempty but stale Angel response or splice two providers' prices.
-_ANGEL_DAILY_RECOVERY_LOCK = threading.Lock()
-_ANGEL_DAILY_RECOVERY_PAUSE_UNTIL = 0.0
-# Track attempt times by completed session, not by position in a stock list.
-_ANGEL_DAILY_ATTEMPTS = {}
 # Daily Live successes survive the overnight retry interval and are shared by
 # the 60-stock and full-universe selections, but never across session dates.
 _DAILY_LIVE_SESSION_HISTORY = {}
 _DAILY_LIVE_SESSION_MAX_BYTES = 16 * 1024 * 1024
-
-
-def _recover_daily_from_angel(tickers, period, cutoff, expected):
-    global _ANGEL_DAILY_RECOVERY_PAUSE_UNTIL
-    from concurrent.futures import ThreadPoolExecutor
-    logger = logging.getLogger('imt.market_data')
-    if not tickers:
-        return {}
-    if not angel_data.is_enabled():
-        logger.warning('DAILY ANGEL RECOVERY unavailable: Angel One credentials not configured')
-        return {}
-    recovered = {}
-    attempted = 0
-    consecutive_bad = 0
-    with _ANGEL_DAILY_RECOVERY_LOCK:
-        started = time_module.monotonic()
-        if started < _ANGEL_DAILY_RECOVERY_PAUSE_UNTIL:
-            logger.warning('DAILY ANGEL RECOVERY cooldown; %d pending', len(tickers))
-            return recovered
-        session = str(expected)
-        for k in list(_ANGEL_DAILY_ATTEMPTS):
-            if k[0] != session:
-                _ANGEL_DAILY_ATTEMPTS.pop(k, None)
-        # Never let a few failing leading tickers starve the remaining universe.
-        tickers = sorted(dict.fromkeys(tickers), key=lambda t: _ANGEL_DAILY_ATTEMPTS.get((session, period, t), -1.0))
-        logger.warning('DAILY ANGEL RECOVERY START pending=%d expected=%s first=%s', len(tickers), expected, tickers[0])
-        def get_one(ticker):
-            try:
-                frame = angel_data.fetch_ohlcv(ticker, '1d', period,
-                                               normalizer=_normalize_single_ohlcv)
-                bars = _verified_completed_history(frame, '1d', cutoff, expected)
-                if bars is not None and len(bars) >= scanner_engine.MIN_BARS:
-                    return ticker, bars
-                logger.info('DAILY ANGEL RECOVERY rejected %s rows=%d last=%s expected=%s',
-                            ticker, len(frame) if frame is not None else 0,
-                            frame.index[-1] if frame is not None and not frame.empty else None, expected)
-            except Exception as exc:
-                logger.warning('DAILY ANGEL RECOVERY error %s: %s', ticker, type(exc).__name__)
-            return ticker, None
-        # Three in-flight requests maximum; the existing Angel client keeps its
-        # global 0.4-second request spacing. Bound request starts, not network time.
-        market_now = pd.Timestamp.now(tz=IST)
-        market_active = nse.is_market_open(market_now)
-        recovery_budget = 12 if market_active else 120
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for i in range(0, len(tickers), 3):
-                if time_module.monotonic() - started >= recovery_budget or consecutive_bad >= 5:
-                    break
-                wave = tickers[i:i+3]
-                attempted += len(wave)
-                for ticker in wave:
-                    _ANGEL_DAILY_ATTEMPTS[(session, period, ticker)] = time_module.monotonic()
-                for ticker, bars in pool.map(get_one, wave):
-                    if bars is not None:
-                        recovered[ticker] = bars
-                        consecutive_bad = 0
-                    else:
-                        consecutive_bad += 1
-                if attempted % 30 == 0:
-                    logger.info('DAILY ANGEL RECOVERY progress attempted=%d/%d recovered=%d',
-                                attempted, len(tickers), len(recovered))
-        if consecutive_bad >= 5:
-            _ANGEL_DAILY_RECOVERY_PAUSE_UNTIL = time_module.monotonic() + 120
-        logger.warning('DAILY ANGEL RECOVERY DONE recovered=%d/%d attempted=%d elapsed=%.2fs',
-                       len(recovered), len(tickers), attempted, time_module.monotonic()-started)
-    return recovered
 
 
 def _recover_calendar_history(tickers, interval, period, cutoff, expected, batch_size):
@@ -778,11 +670,10 @@ def _scan_batch_ohlcv(tickers, interval, period, batch_size=40, *, completed_onl
     if expected is None:
         return fetch_batch_ohlcv(tickers, interval, period, batch_size)
     tickers = list(dict.fromkeys(tickers))
-    angel_first_daily = completed_only and tf == "1d"
-    prefer_angel = True
-    # Keep completed daily Angel-first data separate from other cache policies.
+    completed_daily = completed_only and tf == "1d"
+    # Keep completed daily data separate from other cache policies.
     key = (tuple(tickers), interval, period, batch_size, str(expected), str(now.date()),
-           bool(completed_only), bool(active), prefer_angel, angel_data.is_enabled(), angel_first_daily)
+           bool(completed_only), bool(active), "yahoo_history_v1", completed_daily)
     if cache_namespace is not None:
         key += (cache_namespace,)
     stamp = time_module.monotonic()
@@ -801,8 +692,8 @@ def _scan_batch_ohlcv(tickers, interval, period, batch_size=40, *, completed_onl
                     for t in tickers:
                         if t not in result and t in other_entry[1]:
                             result[t] = other_entry[1][t].copy()
-        daily_live = angel_first_daily and cache_namespace == 'daily_live_final_close_v6'
-        if daily_live or (angel_first_daily and cache_namespace is None and expected.date() < now.date()):
+        daily_live = completed_daily and cache_namespace == 'daily_live_final_close_v6'
+        if daily_live or (completed_daily and cache_namespace is None and expected.date() < now.date()):
             # Publication-window protection is retained by the scheduler.
             # Keep only the same verified closing session and requested period.
             for k in list(_DAILY_LIVE_SESSION_HISTORY):
@@ -821,16 +712,11 @@ def _scan_batch_ohlcv(tickers, interval, period, batch_size=40, *, completed_onl
                 _HISTORY_RETRY_AFTER.pop(old, None)
         requested = [t for t in missing if (key, t) not in _HISTORY_RETRY_AFTER]
     if requested:
-        # A fresh verified Angel result is retained, never overwritten or spliced
-        # with Yahoo. Existing Yahoo-only session seeds remain a fallback cache.
-        validator = (lambda frame: _verified_completed_history(frame, tf, cutoff, expected) is not None) if completed_only else None
-        fetched = _angel_first_history(requested, interval, period, validator)
-        pending = [t for t in requested if t not in fetched]
-        if pending:
-            if completed_only and active and interval in {'5m', '15m'}:
-                fetched.update(_yahoo_session_history(pending, interval, period, batch_size, cutoff, expected))
-            else:
-                fetched.update(fetch_batch_ohlcv(pending, interval, period, batch_size, _prefer_angel=False))
+        # Yahoo history is independent from the Angel WebSocket.
+        if completed_only and active and interval in {"5m", "15m"}:
+            fetched = _yahoo_session_history(requested, interval, period, batch_size, cutoff, expected)
+        else:
+            fetched = fetch_batch_ohlcv(requested, interval, period, batch_size, _prefer_angel=False)
         if completed_only and tf in {'1d', '1w', '1mo'}:
             rejected = [t for t in requested
                         if _verified_completed_history(fetched.get(t), tf, cutoff, expected) is None]
@@ -1189,10 +1075,6 @@ def _cached_single_tf_scan(
 
 @st.cache_data(ttl=30, max_entries=12, show_spinner=False)
 def fetch_realtime_stock_chart_data(ticker: str, interval: str = "5m", period: str = "5d") -> pd.DataFrame:
-    if interval not in PAID_FNO_TIMEFRAMES:
-        angel_df = angel_data.fetch_ohlcv(ticker, interval, period, normalizer=_normalize_single_ohlcv)
-        if angel_df is not None and not angel_df.empty:
-            return angel_df
     try:
         if interval in PAID_FNO_TIMEFRAMES:
             mapped = _fetch_paid_timeframe([ticker], interval)
@@ -2319,14 +2201,8 @@ def _final_display_daily_closes(tickers, target, now):
                         _FINAL_DISPLAY_CLOSES[(date_key,t)] = close
             for t in pending:
                 _FINAL_DISPLAY_RETRY[(date_key,t)] = time_module.monotonic() + 300
-            # Same provider priority as completed daily histories. Only missing
-            # or wrong-date closes go to the secondary provider.
-            if angel_data.is_enabled():
-                try:
-                    accept(angel_data.fetch_many(pending, "1d", "5d", normalizer=_normalize_single_ohlcv), pending)
-                except Exception:
-                    logging.getLogger("imt.market_data").exception("Final close Angel lookup failed")
-            remaining = [t for t in pending if (date_key,t) not in _FINAL_DISPLAY_CLOSES]
+            # Official-date Yahoo cash close; no Angel historical call.
+            remaining = pending
             if remaining:
                 try:
                     accept(fetch_batch_ohlcv(remaining, "1d", "5d", _prefer_angel=False), remaining)

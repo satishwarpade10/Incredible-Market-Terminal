@@ -8,7 +8,6 @@ import pandas as pd
 import requests
 from bs4 import BeautifulSoup
 from numpy.lib.stride_tricks import sliding_window_view
-import angel_data
 import scanner_engine
 from market_cache import pack
 from market_data_service import scan_window_open
@@ -73,10 +72,12 @@ def get_fno_symbols():
     )
 
 def load_history(symbol, period="5y"):
-    df = angel_data.fetch_ohlcv(symbol + ".NS", "1d", period)
+    from fin1 import fetch_batch_ohlcv
+    ticker = symbol + ".NS"
+    df = fetch_batch_ohlcv([ticker], "1d", period).get(ticker)
     if df is None:
         return pd.DataFrame()
-    # Angel candles are provider OHLC (no independently verified adjustment).
+    # Yahoo unadjusted historical OHLCV.
     if df.empty:
         return pd.DataFrame()
 
@@ -315,8 +316,6 @@ class HistoryService:
     def __init__(self, fin, store):
         self.store = store
         self.fin = fin
-        self.angel_streak = 0
-        self.angel_retry_at = 0.0
         self.manual_retry_at = {}
         self.fallback = tuple(sorted({t.removesuffix('.NS') for t in fin.DEFAULT_FNO_TICKERS}))
         self._symbols = self.fallback
@@ -488,8 +487,6 @@ class HistoryService:
         return frame is not None and len(frame) >= 100 and frame.index[-1] == cutoff
 
     def _provider_history(self, symbol, period, provider):
-        if provider == 'angel':
-            return load_history(symbol, period)
         ticker = symbol + '.NS'
         return self.fin.fetch_batch_ohlcv([ticker], '1d', period, _prefer_angel=False).get(ticker)
 
@@ -500,9 +497,9 @@ class HistoryService:
             cached = self.store.get(_key('ohlcv', symbol))
         cutoff = pd.Timestamp(day)
         prior = None
-        prior_source = 'angel'
-        if cached is not None and not cached[2].empty:
-            prior_source = cached[2].attrs.get('history_provider', 'angel')
+        prior_source = 'yahoo'
+        if cached is not None and not cached[2].empty and cached[2].attrs.get('history_provider') == 'yahoo':
+            prior_source = 'yahoo'
             prior = self._daily_frame(cached[2], cutoff)
             if self._fresh(prior, cutoff):
                 prior.attrs['history_provider'] = prior_source
@@ -513,13 +510,11 @@ class HistoryService:
                 return prior
         incremental = prior is not None and len(prior) >= 100 and 0 < (cutoff - prior.index[-1]).days <= 10
         # Keep the same provider for incremental updates; never splice two sources.
-        providers = ['angel', 'yahoo'] if prior_source != 'yahoo' else ['yahoo', 'angel']
+        providers = ['yahoo']
         with scanner_engine.SCAN_LOCK:
             if not self._allowed() or _today() != day:
                 return None
             for provider in providers:
-                if provider == 'angel' and time.monotonic() < self.angel_retry_at:
-                    continue
                 use_incremental = incremental and provider == prior_source
                 try:
                     raw = self._provider_history(symbol, '20d' if use_incremental else '5y', provider)
@@ -539,23 +534,16 @@ class HistoryService:
                     frame = None
                     raw_count, raw_last = 0, None
                 if not self._fresh(frame, cutoff):
-                    if provider == 'angel':
-                        self.angel_streak += 1
-                        if self.angel_streak >= 5:
-                            self.angel_retry_at = time.monotonic() + 120
-                            self.angel_streak = 0
                     LOG.warning('AUTO HISTORY UNUSABLE %s %s raw_rows=%d raw_last=%s valid_rows=%d valid_last=%s expected=%s', symbol, provider, raw_count, raw_last,
                              len(frame) if frame is not None else 0,
                              frame.index[-1] if frame is not None and len(frame) else None, day)
                     continue
-                if provider == 'angel':
-                    self.angel_streak = 0
                 frame.attrs['history_provider'] = provider
                 stored = frame.copy()
                 stored.index = stored.index.strftime('%Y-%m-%dT%H:%M:%S')
                 self.store._put(key, day, time.time(), pack(stored))
                 if provider == 'yahoo':
-                    LOG.info('AUTO HISTORY FALLBACK %s Yahoo OHLC rows=%d', symbol, len(frame))
+                    LOG.info('AUTO HISTORY %s Yahoo OHLC rows=%d', symbol, len(frame))
                 return frame
         return None
 
@@ -650,7 +638,7 @@ class HistoryService:
         self.revision = 0
         LOG.warning('AUTO HISTORY PREPARE %d stocks day=%s', len(symbols), day)
         # Reference stock first; one provider call chain at a time, never a
-        # multi-symbol burst. Existing Angel request throttle still applies.
+        # multi-symbol burst. Use Yahoo historical requests only.
         preferred = ['SBICARD'] if 'SBICARD' in symbols else [symbols[0]]
         with self.lock:
             selected = [job[1] for job in reversed(self.urgent) if job[1] in symbols]
@@ -695,7 +683,7 @@ class HistoryService:
         result = pd.DataFrame()
         attrs = {'missing':missing, 'universe_size':len(symbols), 'total_windows':0,
                  'reference_chart':'', 'charts':[], 'error':'', 'history_revision':self.revision,
-                 'reference_provider': self.history[reference].attrs.get('history_provider','angel') if reference in self.history else '',
+                 'reference_provider': self.history[reference].attrs.get('history_provider','unknown') if reference in self.history else '',
                  'yahoo_history_count': sum(self.history[s].attrs.get('history_provider') == 'yahoo' for s in symbols if s in self.history)}
         try:
             if reference not in self.history:

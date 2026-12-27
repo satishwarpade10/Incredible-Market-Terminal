@@ -13,7 +13,6 @@ import streamlit as st
 from PIL import Image
 from pathlib import Path
 from firebase_login import render_firebase_login, logout_firebase_user
-import angel_data
 from bs4 import BeautifulSoup
 from numpy.lib.stride_tricks import sliding_window_view
 
@@ -1001,10 +1000,12 @@ def get_fno_symbols_safe():
 
 @st.cache_data(ttl=3600, max_entries=80, show_spinner=False)
 def load_history(symbol):
-    df = angel_data.fetch_ohlcv(symbol + ".NS", "1d", "5y")
+    from fin1 import fetch_batch_ohlcv
+    ticker = symbol + ".NS"
+    df = fetch_batch_ohlcv([ticker], "1d", "5y").get(ticker)
     if df is None:
         return pd.DataFrame()
-    # Angel candles are provider OHLC (no independently verified adjustment).
+    # Yahoo unadjusted historical OHLCV; live prices are separate.
     if df.empty:
         return pd.DataFrame()
 
