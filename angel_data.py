@@ -124,7 +124,7 @@ def is_enabled() -> bool:
 
 
 def history_enabled() -> bool:
-    """Historical candles must never use Angel One; WebSocket login is independent."""
+    """Cash historical candles use Yahoo; WebSocket login is independent."""
     return False
 
 
@@ -441,7 +441,9 @@ _candle_call_lock = threading.RLock()
 
 def _candles(exchange: str, token: str, a_interval: str, start: datetime, end: datetime, ticker: str = ""):
     """Count every attempt; never retry a provider rate-limit response immediately."""
-    if not history_enabled():
+    # Stock/cash history stays on Yahoo. Exact daily option premium uses the
+    # separate NFO ONE_DAY endpoint; no other Angel historical requests.
+    if not history_enabled() and not (exchange == "NFO" and a_interval == "ONE_DAY" and str(token).isdigit()):
         return None
     params = {"exchange": exchange, "symboltoken": token, "interval": a_interval,
               "fromdate": start.strftime("%Y-%m-%d %H:%M"), "todate": end.strftime("%Y-%m-%d %H:%M")}
@@ -569,9 +571,11 @@ def _fetch_ohlcv_uncached(ticker: str, interval: str, period: str,
 
 
 def fetch_option_reference_candles(contract, cutoff, timeframe="5m"):
-    """Read-only NFO historical FIVE_MINUTE or ONE_DAY OHLCV for a verified master token.
+    """Read-only exact NFO premium OHLCV using the verified master token.
 
-    No Yahoo/cash fallback or guessed quote; share existing API quota and login.
+    Production allows ONE_DAY only; intraday NFO history is blocked by
+    _candles, while WebSocket ticks continue independently. No Yahoo/cash
+    fallback or guessed quote; share the existing API quota and login.
     """
     import nse_calendar as nse
     try:
@@ -588,7 +592,11 @@ def fetch_option_reference_candles(contract, cutoff, timeframe="5m"):
         frame=_to_frame(raw)
         if frame is None:return None
         frame.index=frame.index.tz_convert(IST)
-        return scanner_engine.completed_bars(frame,"1d" if daily else "5m",now)
+        verified = scanner_engine.completed_bars(frame,"1d" if daily else "5m",now)
+        if daily:
+            log.info("NFO DAILY premium %s completed_rows=%d last=%s target=%s",
+                     contract.symbol, len(verified), verified.index[-1] if not verified.empty else None, now)
+        return verified
     except Exception:
         log.exception("NFO reference candle lookup failed")
         return None
