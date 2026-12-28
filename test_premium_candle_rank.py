@@ -344,7 +344,7 @@ class PremiumTests(unittest.TestCase):
             view(("A.NS",),"1d",module_key="swing")
             snap.assert_not_called();st.rerun.assert_called()
 
-    def test_all_paid_modules_remain_auth_gated_and_use_shared_research(self):
+    def test_all_paid_modules_remain_auth_gated_and_use_stock_research(self):
         tree=ast.parse(Path(__file__).with_name("fin1.py").read_text())
         defs={n.name:ast.unparse(n) for n in tree.body if isinstance(n,ast.FunctionDef)}
         for suffix,mod in (("fno_and_index","fno_index"),("swing_trading","swing"),("investment","investment")):
@@ -352,9 +352,13 @@ class PremiumTests(unittest.TestCase):
             private=defs[f"_private_render_paid_{suffix}_tab"]
             self.assertIn(f"_verified_live_research('{mod}')",public)
             self.assertIn("Premium Momentum research is not enabled for this account",public)
-            self.assertIn("_render_premium_reference_ranking",private)
+            self.assertNotIn("_render_premium_reference_ranking",private)
             self.assertIn(f"_verified_live_research('{mod}')",private)
-        self.assertIn("_render_premium_reference_ranking",defs["_private_render_daily_scanner_tab"])
+        self.assertIn("_render_stock_candle_ranking",defs["_private_render_paid_fno_and_index_tab"])
+        self.assertIn("_render_scan_table",defs["_private_render_paid_swing_trading_tab"])
+        self.assertIn("_render_scan_table",defs["_private_render_paid_investment_tab"])
+        self.assertNotIn("_render_premium_reference_ranking",defs["_private_render_daily_scanner_tab"])
         self.assertIn("_verified_private_admin()",defs["_private_render_daily_scanner_tab"])
 
 if __name__=="__main__":unittest.main()
+

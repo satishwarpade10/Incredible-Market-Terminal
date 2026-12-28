@@ -86,7 +86,7 @@ def project_shortlist(df,*,snapshot=False):
 
 
 def project_closed_cash_ranking(df, target, *, with_market_data=False):
-    """Separate as-of cash research, never premium-confirmed or a live signal."""
+    """As-of completed stock-candle research, never premium-confirmed."""
     columns = list(PUBLIC_COLUMNS) if with_market_data else ['Rank', 'Stock']
     if df is None or df.empty or target is None:
         return pd.DataFrame(columns=columns)
@@ -432,3 +432,4 @@ def project_market_ranking(frame,*,boundary,latest=True):
             rows.append((sym,cl,pct,cl-op,expected,"Latest available" if latest else "Delayed / older data"))
     rows.sort(key=lambda r:(-abs(r[2]),r[0]))
     return pd.DataFrame([(n,*r[:2],round(r[2],4),round(r[3],2),*r[4:]) for n,r in enumerate(rows,1)],columns=MARKET_RANK_COLUMNS)
+

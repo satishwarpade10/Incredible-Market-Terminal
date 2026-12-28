@@ -3924,8 +3924,7 @@ def _private_render_daily_scanner_tab() -> None:
     )
 
     selected_tf = timeframe_labels[selected_label]
-    _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS), selected_tf, module_key="fno_index")
-    st.caption("Separate underlying-only scanner below; its results are not premium-confirmed.")
+    st.caption("Completed stock-candle research. Not option-premium-confirmed.")
 
     with st.expander("Scanner settings", expanded=False):
         c1, c2, c3 = st.columns([2, 1.3, 1.3])
@@ -4238,6 +4237,29 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
     premium_rank()
 
 
+def _render_stock_candle_ranking(df, timeframe, now, *, market_open):
+    """Show the original stock-candle ranking, never conditional on option data."""
+    if not _verified_live_research("fno_index"):
+        return
+    from customer_view import project_closed_cash_ranking
+    title = "Stock Ranking" if market_open else "Historical Stock Ranking"
+    st.markdown(f"#### {title} · {timeframe}")
+    st.caption("Completed stock candles only. Not option-premium-confirmed." if market_open else
+               "Yahoo Finance · completed stock candles only. Not premium-confirmed; not a live signal.")
+    target = scanner_engine.expected_completed_end(timeframe, now)
+    view = project_closed_cash_ranking(_scanner_display_df(df), target, with_market_data=True)
+    if view.empty:
+        if (target is not None and df is not None and df.empty and
+                pd.Timestamp(df.attrs.get("imt_scheduler_boundary")) == target):
+            st.info("No stocks matched the scanner in the available completed-candle data.")
+        else:
+            st.info("No matching fresh stock research results for this completed candle yet.")
+        return
+    st.caption(f"Candle: {_scan_candle_label(target)} · {len(view)} ranked stocks")
+    _render_customer_cards(view, "stock_candle_rank", download_name=f"stocks_{timeframe}.csv")
+    st.caption("Market observations only. Not a buy/sell recommendation; market investments involve risk.")
+
+
 def _private_render_paid_fno_and_index_tab() -> None:
     if not _verified_live_research("fno_index"):
         st.warning("Verified research access required.")
@@ -4276,8 +4298,6 @@ def _private_render_paid_fno_and_index_tab() -> None:
         lookback = 10
     import nse_calendar as nse
     live_rank_mode = nse.is_market_open(pd.Timestamp.now(tz=IST))
-    if live_rank_mode:
-        _render_premium_reference_ranking(tuple(DEFAULT_FNO_TICKERS[:fno_count]), tf_choice)
     if admin and scan_mode == "Intraday" and tf_choice == "5m":
         with st.expander("Separate legacy first-candle research", expanded=False):
             _render_first_candle_momentum(tuple(DEFAULT_FNO_TICKERS[:fno_count]), module_key="fno_index")
@@ -4351,22 +4371,10 @@ def _private_render_paid_fno_and_index_tab() -> None:
         if service is None:
             st.info("Choose a timeframe and run the F&O scan.")
         return
-    # Closed-session stock research uses the existing Yahoo-backed completed
-    # candle job; it is not an alternative input to the strict premium rank.
-    # Keep it separate and above indices, with the same entitlement check.
-    import nse_calendar as nse
-    from premium_candle_rank import SUPPORTED as PREMIUM_TFS
-    if not live_rank_mode and _verified_live_research("fno_index"):
-        from customer_view import project_closed_cash_ranking
-        st.markdown(f"#### Historical Stock Ranking · {active_tf}")
-        st.caption("Yahoo Finance · completed stock candles only. Not premium-confirmed; not a live signal.")
-        cash_target=scanner_engine.expected_completed_end(active_tf,pd.Timestamp.now(tz=IST))
-        cash_view=project_closed_cash_ranking(_scanner_display_df(fno_df),cash_target,with_market_data=True)
-        if cash_view.empty:
-            st.info("No matching fresh stock research results for this completed candle yet.")
-        else:
-            st.caption(f"Candle: {_scan_candle_label(cash_target)} · {len(cash_view)} ranked stocks")
-            _render_customer_cards(cash_view,"closed_fno_rank")
+    # Use the same existing stock scanner for every timeframe, live or closed.
+    # Option data is retained for private diagnostics only; it cannot block ranks.
+    rank_now = pd.Timestamp.now(tz=IST)
+    _render_stock_candle_ranking(fno_df, active_tf, rank_now, market_open=nse.is_market_open(rank_now))
     # Keep the existing snapshot section separate and unchanged in purpose.
     st.markdown("#### NSE Index Snapshot")
     if idx_df is not None and not idx_df.empty:
@@ -4400,9 +4408,8 @@ def _private_render_paid_fno_and_index_tab() -> None:
     else:
         st.info("No matching index patterns in the available results." if admin else "No matching indices in the available results.")
     mode_label=st.session_state.get('paid_fno_scan_mode',scan_mode)
-    from premium_candle_rank import SUPPORTED as PREMIUM_TFS
-    if not admin and (not live_rank_mode or active_tf in PREMIUM_TFS):
-        return  # one stock ranking: closed-session cash OR live premium-confirmed
+    if not admin:
+        return  # exactly one stock ranking; private diagnostics remain admin-only
     st.markdown(f"#### Separate underlying-only research · {active_tf}" if admin else f"#### Underlying-only research · {active_tf}")
     if admin:
         with st.expander("About precision ranking"):
@@ -4460,8 +4467,7 @@ def _private_render_paid_swing_trading_tab() -> None:
     )
     if not unlocked:
         return
-    _render_premium_reference_ranking(tuple(SWING_CANDIDATE_TICKERS), "1d", module_key="swing")
-    st.caption("Listed F&O stocks only in the premium shortlist above. Underlying-only swing research is separate; non-F&O stocks have no option reference.")
+    st.caption("Completed stock-candle research. Not option-premium-confirmed.")
     _render_research_price_tools("swing", SWING_CANDIDATE_TICKERS, "swing")
     import sys
     from market_data_service import get_service, swing_job
@@ -4495,7 +4501,7 @@ def _private_render_paid_swing_trading_tab() -> None:
         st.warning("No matching swing setups. Adjust the filters to explore more stocks." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"#### Separate underlying-only Swing research ({len(df)})")
+    st.markdown(f"#### Stock Ranking · Swing ({len(df)})")
     _render_scan_table(df, "swing_setups", "swing")
     pick = st.selectbox("Stock Chart Analysis (swing stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="swing_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="swing_backtest_btn"):
@@ -4553,13 +4559,7 @@ def _private_render_paid_investment_tab() -> None:
         st.error("Automatic scanner is not running. Check Render startup logs." if admin else "Market data is temporarily unavailable. Please check again shortly.")
         return
     inv_tf = st.selectbox("Timeframe", ["1d","1w","1mo"], index=0, key="inv_research_tf")
-    if inv_tf == "1d":
-        _render_premium_reference_ranking(tuple(INVESTMENT_CANDIDATE_TICKERS), inv_tf, module_key="investment")
-        st.caption("Listed F&O stocks only in the premium shortlist above. Underlying-only investment research is separate.")
-    else:
-        st.caption("Weekly/monthly cash research is not premium-confirmed. A rolling series across option expiries is not a single verified premium candle.")
-        with st.expander("Separate daily premium confirmation (F&O only)", expanded=False):
-            _render_premium_reference_ranking(tuple(INVESTMENT_CANDIDATE_TICKERS), "1d", module_key="investment")
+    st.caption("Completed stock-candle research. Not option-premium-confirmed.")
     job = investment_job(sys.modules[__name__], inv_lb, require_200dma, timeframe=inv_tf)
     changed = st.session_state.get("imt_investment_auto_selection") != job.key
     st.session_state["imt_investment_auto_selection"] = job.key
@@ -4572,7 +4572,7 @@ def _private_render_paid_investment_tab() -> None:
         st.warning("No investment stocks matched the 200-DMA filter right now." if admin else "No matching stocks in the latest available results.")
         return
 
-    st.markdown(f"#### Separate underlying-only Investment research · {inv_tf}")
+    st.markdown(f"#### Stock Ranking · {inv_tf}")
     _render_scan_table(df, "invest_setups", "investment")
     pick = st.selectbox("Stock Chart Analysis (investment stocks)" if admin else "Choose stock to view chart", df["Ticker"].tolist(), format_func=lambda x: str(x) if admin else str(x).removesuffix(".NS"), key="inv_chart_pick")
     if _verified_private_admin() and st.button("Run chronological holdout validation (research only)", key="investment_backtest_btn"):
@@ -4593,4 +4593,5 @@ def _private_render_paid_investment_tab() -> None:
             target_1r=row.get("Target1R"),
             target_2r=row.get("Target2R"),
         )
+
 
