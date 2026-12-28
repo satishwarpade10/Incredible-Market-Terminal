@@ -311,6 +311,8 @@ class PremiumTests(unittest.TestCase):
         exec(compile(ast.Module(body=[fn],type_ignores=[]),"premium_ui","exec"),ns)
         view=ns["_render_premium_reference_ranking"]
         service=Mock()
+        service.store.get.return_value=None
+        ns["_render_customer_cards"]=Mock()
         with patch.object(svc,"get_service",return_value=service),patch.object(p.PREMIUM_CANDLES,"request") as req,patch.object(p.PREMIUM_CANDLES,"snapshot",return_value=(DAY,p.rank_view([]),None)) as snap:
             view(("A.NS","NONFNO.NS"),"1d",module_key="investment")
             req.assert_not_called()
@@ -323,13 +325,19 @@ class PremiumTests(unittest.TestCase):
             req.assert_not_called();snap.assert_not_called()
             view(("NONFNO.NS",),"1d",module_key="swing")
             req.assert_not_called();snap.assert_not_called()
-            # Approved customers get only Rank and Stock, no Direction/Timeframe or scores.
+            # Approved customers get stock-ranked cards with only factual stock market fields.
             ns["_verified_private_admin"]=lambda:False
             visible=pd.DataFrame([[1,"A","LONG","1d"]],columns=p.STOCK_COLUMNS)
             status=dict(technical_covered=2,checked=1,cash_candidates=1,unavailable=0,pending=0,anchor_missing=0)
             snap.return_value=(DAY,visible,status)
             view(("A.NS",),"1d",module_key="swing")
-            self.assertEqual(list(st.dataframe.call_args.args[0]),["Rank","Stock"])
+            from customer_view import PUBLIC_COLUMNS
+            cards=ns["_render_customer_cards"].call_args.args[0]
+            self.assertEqual(list(cards),list(PUBLIC_COLUMNS))
+            self.assertEqual(cards.Stock.tolist(),["A"])
+            self.assertEqual(cards.Rank.tolist(),[1])
+            self.assertTrue(cards["Close (₹)"].isna().all())
+            st.dataframe.assert_not_called()
             snap.reset_mock()
             # Loss of entitlement before the fragment executes never reveals the results.
             access.side_effect=[True,False]

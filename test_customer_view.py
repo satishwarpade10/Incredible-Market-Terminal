@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import unittest
 import pandas as pd
-from customer_view import PUBLIC_COLUMNS, project_shortlist, project_objective, project_historical, project_closed_cash_ranking, cards_html
+from customer_view import PUBLIC_COLUMNS, project_shortlist, project_objective, project_historical, project_closed_cash_ranking, project_premium_stock_cards, cards_html
 
 STAMP='24-Dec-2026 11:15 IST'
 LATEST='LATEST AVAILABLE (NOT EXCHANGE-GUARANTEED LIVE)'
@@ -39,6 +39,52 @@ class CustomerViewTests(unittest.TestCase):
         self.assertTrue(project_closed_cash_ranking(df,target).empty)
         df.loc[0,'SignalCandleTimeIST']=STAMP;df.attrs.clear()
         self.assertTrue(project_closed_cash_ranking(df,target).empty)
+    def test_closed_rank_cards_preserve_order_exact_boundary_and_stock_values(self):
+        df=sample();target=pd.Timestamp('2026-12-24 11:15',tz='Asia/Kolkata')
+        df.attrs['imt_scheduler_boundary']=str(target)
+        df.loc[1,'MarketDataStatus']=LATEST
+        v=project_closed_cash_ranking(df,target,with_market_data=True)
+        self.assertEqual(v.Rank.tolist(),[1,2])
+        self.assertEqual(v.Stock.tolist(),['INDUSINDBK','ABC'])
+        self.assertEqual(v['Candle move (%)'].tolist(),[.56,-1.60])
+        card=cards_html(v)
+        for text in ('#1 · INDUSINDBK','#2 · ABC','₹1,016.10','▲ +0.56%','▼ -1.60%',STAMP):
+            self.assertIn(text,card)
+        self.assertNotIn(SECRET,card)
+        v=project_closed_cash_ranking(df,target+pd.Timedelta(minutes=5),with_market_data=True)
+        self.assertTrue(v.empty)
+
+    def test_premium_cards_use_only_current_cash_values_and_keep_rank(self):
+        target=pd.Timestamp('2026-12-24 11:15',tz='Asia/Kolkata')
+        ranked=pd.DataFrame([dict(Rank=1,Stock='ABC',Direction='SHORT',Premium=SECRET),
+                             dict(Rank=2,Stock='INDUSINDBK',Direction='LONG',Premium=SECRET)])
+        cash=pd.DataFrame([dict(Symbol='INDUSINDBK.NS',Session='2026-12-24',Close=1016,CandleOpen=1000,CashScore=SECRET),
+                           dict(Symbol='ABC.NS',Session='2026-12-24',Close=195,CandleOpen=200,CashScore=SECRET)])
+        cash.attrs['imt_scheduler_boundary']=str(target)
+        v=project_premium_stock_cards(ranked,cash,target)
+        self.assertEqual(list(v),list(PUBLIC_COLUMNS))
+        self.assertEqual(v.Stock.tolist(),['ABC','INDUSINDBK'])
+        self.assertEqual(v.Rank.tolist(),[1,2])
+        self.assertEqual(v['Candle move (%)'].tolist(),[-2.5,1.6])
+        self.assertEqual(v['Candle move (pts)'].tolist(),[-5,16])
+        card=cards_html(v)
+        self.assertIn('▼ -2.50%',card);self.assertIn('▲ +1.60%',card)
+        self.assertNotIn(SECRET,card)
+        self.assertNotIn('Premium',card)
+        self.assertEqual(v.attrs,{})
+        for c,t in [(cash,target+pd.Timedelta(minutes=5)),(None,target)]:
+            missing=project_premium_stock_cards(ranked,c,t)
+            self.assertEqual(missing.Rank.tolist(),[1,2])
+            self.assertTrue(missing['Close (₹)'].isna().all())
+            self.assertTrue(missing['Candle move (%)'].isna().all())
+        legacy=cash.drop(columns='CandleOpen')
+        missing=project_premium_stock_cards(ranked,legacy,target)
+        self.assertEqual(missing['Close (₹)'].tolist(),[195,1016])
+        self.assertTrue(missing['Candle move (%)'].isna().all())
+        duplicate=pd.concat([cash,cash.iloc[[0]]],ignore_index=True)
+        duplicate.attrs=cash.attrs
+        self.assertTrue(pd.isna(project_premium_stock_cards(ranked,duplicate,target).iloc[1]['Close (₹)']))
+
     def test_actual_move_not_trade_direction(self):
         view=project_shortlist(sample())
         self.assertEqual(view['Candle move (%)'].tolist(),[0.56,-1.60])

@@ -3360,9 +3360,19 @@ def run_scheduled_strict_premium_cash(tickers,timeframe,cutoff):
         if row is None:
             missing.append(ticker)
         else:
-            rows.append(dict(Symbol=ticker,Session=str(target.date()),**row))
+            # Display-only open from the same verified completed cash bar.
+            # The rank engine continues using its existing Close and criteria.
+            candle_open = None
+            if ticker not in stale:
+                try:
+                    candle_open = float(frame["Open"].iloc[-1])
+                    if not np.isfinite(candle_open) or candle_open <= 0:
+                        candle_open = None
+                except (KeyError, TypeError, ValueError, IndexError):
+                    pass
+            rows.append(dict(Symbol=ticker,Session=str(target.date()),CandleOpen=candle_open,**row))
             if not row.get("TechnicalData"):missing.append(ticker)
-    result=pd.DataFrame(rows,columns=["Symbol","Session","Close","PreviousClose","PreviousSession","CashOK","Direction","CashScore","TechnicalData","CashReason"])
+    result=pd.DataFrame(rows,columns=["Symbol","Session","Close","PreviousClose","PreviousSession","CashOK","Direction","CashScore","TechnicalData","CashReason","CandleOpen"])
     reasons={str(k):int(v) for k,v in result.CashReason.value_counts().items()}
     reasons["no_exact_bar"]=len(symbols)-len(result)
     result.attrs.update(imt_universe_size=len(symbols),imt_missing_or_stale=missing,imt_full_fresh_universe=not missing,imt_cash_reasons=reasons)
@@ -4211,16 +4221,17 @@ def _render_premium_reference_ranking(tickers, timeframe, *, module_key="fno_ind
             else:
                 st.info("No verified stock qualifies for this candle.")
             return
-        # The only customer columns are rank and stock; directional color does
-        # not expose strikes, scores, weights, features or model internals.
+        # The customer sees the stock rank and factual underlying candle fields
+        # in the same cards as the index list. Never reveal premium/model fields.
         if _verified_private_admin():
             st.dataframe(frame,hide_index=True,width="stretch")
         else:
-            visible=frame.loc[:,["Rank","Stock"]].copy()
-            markers=frame["Direction"].map({"LONG":"🟢 ","SHORT":"🔴 "}).fillna("")
-            visible["Stock"]=markers+visible["Stock"].astype(str)
-            st.dataframe(visible,hide_index=True,width="stretch")
-            st.caption("Green: rising underlying candle · red: falling underlying candle.")
+            from customer_view import project_premium_stock_cards
+            cached = service.store.get(strict_premium_cash_job(DEFAULT_FNO_TICKERS,timeframe).key)
+            cash = cached[2] if cached else None
+            visible = project_premium_stock_cards(frame,cash,target)
+            _render_customer_cards(visible,"premium_rank_"+module_key)
+            st.caption("Stock candle move only · premium confirmation determines rank.")
         if status["pending"]:
             st.caption("Partial premium coverage; additional verified contracts may change the ranks.")
         st.caption("Research observations, not guaranteed price movement or trading advice.")
@@ -4350,12 +4361,12 @@ def _private_render_paid_fno_and_index_tab() -> None:
         st.markdown(f"#### Historical Stock Ranking · {active_tf}")
         st.caption("Yahoo Finance · completed stock candles only. Not premium-confirmed; not a live signal.")
         cash_target=scanner_engine.expected_completed_end(active_tf,pd.Timestamp.now(tz=IST))
-        cash_view=project_closed_cash_ranking(_scanner_display_df(fno_df),cash_target)
+        cash_view=project_closed_cash_ranking(_scanner_display_df(fno_df),cash_target,with_market_data=True)
         if cash_view.empty:
             st.info("No matching fresh stock research results for this completed candle yet.")
         else:
             st.caption(f"Candle: {_scan_candle_label(cash_target)} · {len(cash_view)} ranked stocks")
-            st.dataframe(cash_view,hide_index=True,width="stretch")
+            _render_customer_cards(cash_view,"closed_fno_rank")
     # Keep the existing snapshot section separate and unchanged in purpose.
     st.markdown("#### NSE Index Snapshot")
     if idx_df is not None and not idx_df.empty:

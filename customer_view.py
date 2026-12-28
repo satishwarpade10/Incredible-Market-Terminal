@@ -85,9 +85,9 @@ def project_shortlist(df,*,snapshot=False):
     v=pd.DataFrame(out,columns=columns);v.attrs={};return v
 
 
-def project_closed_cash_ranking(df, target):
+def project_closed_cash_ranking(df, target, *, with_market_data=False):
     """Separate as-of cash research, never premium-confirmed or a live signal."""
-    columns = ['Rank', 'Stock']
+    columns = list(PUBLIC_COLUMNS) if with_market_data else ['Rank', 'Stock']
     if df is None or df.empty or target is None:
         return pd.DataFrame(columns=columns)
     try:
@@ -100,12 +100,62 @@ def project_closed_cash_ranking(df, target):
     view = project_shortlist(df)
     view = view.loc[(view['Data status'] == 'Latest available') & (view['Candle end (IST)'] == stamp) &
                     view['Close (₹)'].notna() & (view['Stock'] != 'Unavailable')].drop_duplicates('Stock')
+    if with_market_data:
+        out = view.loc[:, list(PUBLIC_COLUMNS)].copy().reset_index(drop=True)
+        out['Rank'] = range(1, len(out)+1)
+        out['Observation'] = ''
+        out.attrs = {}
+        return out
     rows = []
     for _, row in view.iterrows():
         move = _number(row['Candle move (%)'])
         marker = '🟢 ' if move is not None and move > 0 else ('🔴 ' if move is not None and move < 0 else '')
         rows.append((len(rows)+1, marker+row['Stock']))
     return pd.DataFrame(rows, columns=columns)
+
+
+
+def project_premium_stock_cards(ranked, cash, target):
+    """Keep the premium rank fixed; show only same-boundary underlying market fields.
+
+    Older cached cash results may lack CandleOpen; never infer the move, substitute
+    a premium move, or remove a confirmed ranked stock because a display field is missing.
+    """
+    if ranked is None or ranked.empty:
+        return pd.DataFrame(columns=PUBLIC_COLUMNS)
+    stamp = 'Unavailable'
+    verified = {}
+    try:
+        target = pd.Timestamp(target)
+        if target.tzinfo is not None and not pd.isna(target):
+            stamp = target.tz_convert('Asia/Kolkata').strftime('%d-%b-%Y %H:%M IST')
+            if (cash is not None and not cash.empty and
+                    pd.Timestamp(cash.attrs.get('imt_scheduler_boundary')) == target and
+                    {'Symbol', 'Close', 'Session'} <= set(cash.columns)):
+                day = str(target.tz_convert('Asia/Kolkata').date())
+                exact = cash.loc[cash['Session'].astype(str).eq(day)]
+                for _, r in exact.iterrows():
+                    sym = _symbol(r['Symbol'])
+                    if sym == 'Unavailable' or sym in verified:
+                        verified[sym] = None
+                    else:
+                        verified[sym] = r
+    except (TypeError, ValueError, OverflowError):
+        verified = {}
+    out = []
+    for _, rankrow in ranked.iterrows():
+        rank, sym = _number(rankrow.get('Rank')), _symbol(rankrow.get('Stock'))
+        if rank is None or rank < 1 or not rank.is_integer() or sym == 'Unavailable':
+            continue
+        r = verified.get(sym)
+        cl = _number(r.get('Close')) if r is not None else None
+        op = _number(r.get('CandleOpen')) if r is not None else None
+        cl = cl if cl is not None and cl > 0 else None
+        pts = cl-op if cl is not None and op is not None and op > 0 else None
+        pct = pts/op*100 if pts is not None else None
+        out.append((int(rank), sym, cl, pct, pts, stamp if cl is not None else 'Unavailable',
+                    'Latest available' if cl is not None else 'Unavailable', ''))
+    return pd.DataFrame(out, columns=PUBLIC_COLUMNS)
 
 
 def project_objective(df):
